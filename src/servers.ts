@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import nbt from "prismarine-nbt";
-import { instanceDir, type PrismConfig } from "./config.js";
+import { gameDir, instanceDir, type PrismConfig } from "./config.js";
 import { audit, backupFiles, requireConfirm, requireWritable } from "./safety.js";
 
 // Multiplayer server list (minecraft/servers.dat, uncompressed NBT):
@@ -12,7 +12,7 @@ import { audit, backupFiles, requireConfirm, requireWritable } from "./safety.js
 type Tree = any;
 
 function serversDatPath(cfg: PrismConfig, instanceId: string): string {
-  return path.join(instanceDir(cfg.dataDir, instanceId), "minecraft", "servers.dat");
+  return path.join(gameDir(cfg.dataDir, instanceId), "servers.dat");
 }
 
 function emptyTree(): Tree {
@@ -48,7 +48,10 @@ export function addToTree(tree: Tree, name: string, ip: string): Tree {
     tree.value.servers = { type: "list", value: { type: "compound", value: [] } };
   }
   const list = tree.value.servers;
-  if (!Array.isArray(list.value.value)) list.value = { type: "compound", value: [] };
+  if (!Array.isArray(list.value?.value)) list.value = { type: "compound", value: [] };
+  // Minecraft encodes empty server lists with element type "end"; switch to
+  // "compound" before pushing entries so NBT serialization writes them properly.
+  list.value.type = "compound";
   list.value.value.push({
     name: { type: "string", value: name },
     ip: { type: "string", value: ip },
@@ -84,6 +87,9 @@ export async function listServers(cfg: PrismConfig, instanceId: string) {
 
 export async function addServer(cfg: PrismConfig, instanceId: string, name: string, ip: string) {
   requireWritable(cfg);
+  if (!fs.existsSync(instanceDir(cfg.dataDir, instanceId))) {
+    throw new Error(`instance not found: ${instanceId}`);
+  }
   const tree = await readTree(cfg, instanceId);
   if (serversFromTree(tree).some((s) => s.ip === ip && s.name === name)) {
     return { added: false, reason: "an entry with this name and ip already exists", servers: serversFromTree(tree) };

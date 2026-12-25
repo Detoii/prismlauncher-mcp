@@ -3,15 +3,17 @@
 English | [日本語](README.ja.md)
 
 An MCP (Model Context Protocol) server that lets an AI agent operate
-[Prism Launcher](https://prismlauncher.org/) at the **file level** — create
-instances, install mods from Modrinth, launch the game, read logs and fetch
-screenshots — without modifying the stock launcher. It also carries
-mod-translation support tools (lang extraction, consistency checks and
-language-pack building) that run only when explicitly called.
+[Prism Launcher](https://prismlauncher.org/) and compatible forks such as
+[Freesm Launcher](https://freesmlauncher.org/) on **Linux, macOS, and Windows**
+at the **file level** — create instances, install mods from Modrinth and
+CurseForge, launch/stop the game, read logs and fetch screenshots — without
+modifying the stock launcher. It also carries mod-translation support tools
+(lang extraction, consistency checks and language-pack building) that run only
+when explicitly called.
 
-This is Layer 1 of the `prism` project (see `../PLAN.md`). Layer 2
-(`prism-bridge`, a patched Prism fork) adds live operations later; everything
-here works with an unmodified Prism Launcher installation.
+Everything here works with an unmodified Prism Launcher or Freesm Launcher
+installation. When an optional `prism-bridge`-enabled build is running for the
+data directory, supported live operations automatically route through it.
 
 ## How it works
 
@@ -25,8 +27,9 @@ Prism keeps almost everything an agent needs in plain files:
 | Logs | `instances/<id>/minecraft/logs/latest.log` |
 | Screenshots | `instances/<id>/minecraft/screenshots/*.png` |
 
-Launching still goes through Prism itself (`prismlauncher --launch <id>`), so
-accounts, Java resolution and downloads stay in Prism's hands.
+Launching still goes through the launcher itself (`prismlauncher` / `freesmlauncher --launch <id>`), so
+accounts, Java resolution and downloads stay in the launcher's hands. Both
+`minecraft/` and `.minecraft/` instance game folders are supported.
 
 ## Translation support (explicit invocation only)
 
@@ -45,7 +48,7 @@ automatically by other tools; a client must call them directly.
 
 ## Safety model
 
-- **Destructive tools require `confirm: true`** (`delete_instance`, `stop_instance`).
+- **Destructive tools require `confirm: true`** (`delete_instance`, `stop_instance`, `remove_mod`, `dedupe_mod`, `remove_server`, and overwriting an existing pack in `build_lang_pack`).
 - Files that would be overwritten or deleted are first copied to
   `prismlauncher-mcp/backups/<timestamp>/` inside the data dir.
 - **Every mutation is audit-logged** to `prismlauncher-mcp/agent-ops.jsonl` in the data dir.
@@ -57,6 +60,9 @@ automatically by other tools; a client must call them directly.
 ```sh
 npm install
 npm run build
+# Linux / macOS (example: Freesm Launcher)
+node dist/index.js --data-dir ~/.local/share/FreesmLauncher
+# Windows (example: Prism Launcher)
 node dist/index.js --data-dir C:\path\to\PrismLauncher-data
 ```
 
@@ -64,10 +70,9 @@ Data dir resolution order:
 
 1. `--data-dir` argument, or the `PRISM_DATA_DIR` environment variable
 2. `UserData/` next to the executable (portable installs), if initialized
-3. `%APPDATA%\PrismLauncher`
+3. Platform default (`~/.local/share/{PrismLauncher,FreesmLauncher}` + Flatpak on Linux, `~/Library/Application Support/{PrismLauncher,FreesmLauncher}` on macOS, `%APPDATA%\{PrismLauncher,FreesmLauncher}` on Windows)
 
-Set `PRISM_EXE` to point at `prismlauncher.exe` if it is not in the default
-install location (`%LOCALAPPDATA%\Programs\PrismLauncher`) or on `PATH`.
+Set `PRISM_EXE` to point at your launcher executable (e.g. `prismlauncher`, `freesmlauncher`, an `.AppImage`, `.app` binary, or `prismlauncher.exe`) if it is not in a standard install location or on `PATH`.
 
 ## Tools
 
@@ -75,11 +80,11 @@ install location (`%LOCALAPPDATA%\Programs\PrismLauncher`) or on `PATH`.
 `clone_instance`, `delete_instance`, `set_instance_setting`,
 `get_instance_setting`, `list_instance_settings` (the common keys with
 their effective values in one call), `list_groups`,
-`list_versions`, `export_instance` (.mrpack via the bridge, or a plain zip),
+`list_versions`, `export_instance` (.mrpack or plain zip; works both with and without the bridge),
 `diagnose_instance` (launch-readiness: effective Java vs. the version the
-instance's Minecraft requires, memory, concrete issues), `list_javas`
+instance's Minecraft requires, memory, concrete issues), `list_javas` (probes local JVMs and launcher-managed Javas without needing the bridge)
 
-**Settings:** `get_settings`, `set_setting` (global `prismlauncher.cfg`)
+**Settings:** `get_settings`, `set_setting` (global `freesmlauncher.cfg` / `prismlauncher.cfg`)
 
 **Mods (Modrinth):** `search_mods`, `install_mod` (required dependencies are
 installed recursively and reported; optional ones are only reported),
@@ -138,22 +143,14 @@ For AI agents: [docs/agent-guide.md](docs/agent-guide.md) (operating rules, work
 
 ## Status
 
-v0.8.0 — Phase 1 (file-level operation) is implemented and verified,
-including the end-to-end demo (create instance → install mod → launch →
-title-screen screenshot), dependency-aware installs from Modrinth and
-CurseForge, update checks, modpack import (.mrpack and CurseForge zip),
-servers.dat editing and the translation support tools. v0.6.0 adds the
-Phase 2 bridge transport: when a bridge-enabled Prism is running for the
-data directory, create/launch/stop/set_setting route through the live app
-(see `bridge_status`). v0.7.0 extends bridge routing to per-instance
-settings (`set_instance_setting`, plus the new `get_instance_setting`),
-so Java arguments and memory limits can be changed safely while Prism
-is running. v0.8.0 adds `list_instance_settings`, `export_instance`,
-`install_modpack`, `update_all_mods`, world copy/backup, and the
-Java tooling (`list_javas`, `diagnose_instance`) on bridge v1.3, which
-also accepts a single-player world as a launch target. v0.9.0 adds the
-cross-source tools (`cross_check_mods`, `dedupe_mod`). A repeatable smoke
-test lives in `scripts/smoke.mjs`.
+v0.9.1 — Cross-platform (Linux, macOS, Windows) file-level operation for Prism
+Launcher and Freesm Launcher is implemented and verified, including instance
+creation, Modrinth and CurseForge dependency-aware installs, update checks,
+cross-source deduplication (`cross_check_mods`, `dedupe_mod`), modpack
+import/export (`.mrpack` and CurseForge zip), local Java discovery/diagnostics,
+`servers.dat` editing, and translation support tools. Optional Phase 2 bridge
+routing is used automatically when a bridge-enabled launcher is running. A
+repeatable smoke test lives in `scripts/smoke.mjs`.
 
 ## License
 

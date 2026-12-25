@@ -30,7 +30,7 @@ export interface MetaIndex {
 }
 
 export async function fetchIndex(uid: string): Promise<MetaIndex> {
-  const res = await fetch(`${META_BASE}/${uid}/index.json`);
+  const res = await fetch(`${META_BASE}/${encodeURIComponent(uid)}/index.json`);
   if (!res.ok) throw new Error(`meta API: ${uid}/index.json -> HTTP ${res.status}`);
   return (await res.json()) as MetaIndex;
 }
@@ -50,10 +50,16 @@ export function resolveLoaderVersion(
   mcVersion: string,
   wanted?: string,
 ): MetaVersion {
+  const anyPinsMc = versions.some((v) =>
+    v.requires?.some((r) => r.uid === "net.minecraft" && typeof r.equals === "string"),
+  );
   const compatible = versions.filter((v) =>
     v.requires?.some((r) => r.uid === "net.minecraft" && r.equals === mcVersion),
   );
-  const pool = compatible.length > 0 ? compatible : versions;
+  // Loaders like Fabric/Quilt are MC-agnostic (entries never pin net.minecraft),
+  // whereas Forge/NeoForge/LiteLoader pin net.minecraft and must NOT fall back
+  // to builds for a different Minecraft version.
+  const pool = anyPinsMc ? compatible : versions;
   if (wanted) {
     const hit = pool.find((v) => v.version === wanted);
     if (!hit) throw new Error(`loader version ${wanted} not found for Minecraft ${mcVersion}`);

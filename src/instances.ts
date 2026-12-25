@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import AdmZip from "adm-zip";
 import { instanceDir, instancesDir, mcpHome, type PrismConfig } from "./config.js";
-import { parseIni, stringifyIni, iniGet, iniSet } from "./ini.js";
+import { isDirectoryFollowingLinks, sanitizeFileName, walkFiles } from "./fs-utils.js";
+import { parseIni, stringifyIni, iniGet, iniSection, iniSet } from "./ini.js";
 import { fetchIndex, resolveLwjgl, resolveLoaderVersion, LOADER_UIDS } from "./meta.js";
 import { audit, backupFiles, requireConfirm, requireWritable } from "./safety.js";
 
@@ -44,7 +45,8 @@ function summarize(id: string, dir: string): InstanceSummary {
     name = iniGet(ini, "General", "name") ?? id;
     iconKey = iniGet(ini, "General", "iconKey");
     const ts = iniGet(ini, "General", "lastLaunchTime");
-    if (ts) lastLaunch = new Date(Number(ts)).toISOString();
+    const ms = ts !== undefined ? Number(ts) : NaN;
+    if (Number.isFinite(ms) && ms > 0) lastLaunch = new Date(ms).toISOString();
   }
   const pack = readPack(dir);
   const mc = pack?.components.find((c) => c.uid === "net.minecraft");
@@ -71,11 +73,10 @@ export function listInstances(cfg: PrismConfig): InstanceSummary[] {
   return fs
     .readdirSync(root, { withFileTypes: true })
     .filter((e) => {
-      try {
-        return fs.statSync(path.join(root, e.name)).isDirectory();
-      } catch {
-        return false;
-      }
+      const full = path.join(root, e.name);
+      if (!isDirectoryFollowingLinks(full, e)) return false;
+      // Ignore launcher temp/internal folders (e.g. _LAUNCHER_TEMP).
+      return fs.existsSync(path.join(full, "instance.cfg")) || fs.existsSync(path.join(full, "mmc-pack.json"));
     })
     .map((e) => summarize(e.name, path.join(root, e.name)))
     .sort((a, b) => a.name.localeCompare(b.name));
@@ -85,10 +86,10 @@ export function getInstance(cfg: PrismConfig, id: string) {
   const dir = instanceDir(cfg.dataDir, id);
   if (!fs.existsSync(dir)) throw new Error(`instance not found: ${id}`);
   const cfgPath = path.join(dir, "instance.cfg");
-  const settings: Record<string, string> = {};
+  let settings: Record<string, string> = {};
   if (fs.existsSync(cfgPath)) {
     const ini = parseIni(fs.readFileSync(cfgPath, "utf8"));
-    for (const [k, v] of ini.get("General") ?? []) settings[k] = v;
+    settings = iniSection(ini, "General");
   }
   return {
     ...summarize(id, dir),
@@ -109,8 +110,7 @@ export interface CreateInstanceArgs {
 
 export async function createInstance(cfg: PrismConfig, args: CreateInstanceArgs) {
   requireWritable(cfg);
-  const id = args.name.replace(/[\\/:*?"<>|]/g, "_").trim();
-  if (!id) throw new Error("instance name is empty after sanitizing");
+  const id = sanitizeFileName(args.name, "instance name");
   const dir = instanceDir(cfg.dataDir, id);
   if (fs.existsSync(dir)) throw new Error(`instance already exists: ${id}`);
 
@@ -127,7 +127,7 @@ export async function createInstance(cfg: PrismConfig, args: CreateInstanceArgs)
 
   let loaderName: string | undefined;
   if (args.loader) {
-    const uid = LOADER_UIDS[args.loader] ?? args.loader;
+    const uid = LOADER_UIDS[args.loader.toLowerCase()] ?? args.loader;
     const idx = await fetchIndex(uid);
     const lv = resolveLoaderVersion(idx.versions, args.mcVersion, args.loaderVersion);
     loaderName = idx.name;
@@ -139,11 +139,9 @@ export async function createInstance(cfg: PrismConfig, args: CreateInstanceArgs)
   fs.writeFileSync(path.join(dir, "mmc-pack.json"), JSON.stringify(pack, null, 4) + "\n", "utf8");
 
   const ini = new Map<string, Map<string, string>>();
-  const general = new Map<string, string>();
-  general.set("InstanceType", "OneSix");
-  general.set("name", args.name);
-  general.set("iconKey", args.iconKey ?? "default");
-  ini.set("General", general);
+  iniSet(ini, "General", "InstanceType", "OneSix");
+  iniSet(ini, "General", "name", args.name);
+  iniSet(ini, "General", "iconKey", args.iconKey ?? "default");
   fs.writeFileSync(path.join(dir, "instance.cfg"), stringifyIni(ini), "utf8");
 
   if (args.group) setInstanceGroup(cfg, id, args.group);
@@ -152,10 +150,16 @@ export async function createInstance(cfg: PrismConfig, args: CreateInstanceArgs)
   return { id, dir, mcVersion: args.mcVersion, loader: loaderName, components };
 }
 
-export function listGroups(cfg: PrismConfig): string[] {
-  // Prism stores instgroups.json inside instances/ (older layouts: data root).
+function instGroupsPath(cfg: PrismConfig): string {
   const inInstances = path.join(instancesDir(cfg.dataDir), "instgroups.json");
-  const p = fs.existsSync(inInstances) ? inInstances : path.join(cfg.dataDir, "instgroups.json");
+  if (fs.existsSync(inInstances)) return inInstances;
+  const inRoot = path.join(cfg.dataDir, "instgroups.json");
+  if (fs.existsSync(inRoot)) return inRoot;
+  return inInstances;
+}
+
+export function listGroups(cfg: PrismConfig): string[] {
+  const p = instGroupsPath(cfg);
   if (!fs.existsSync(p)) return [];
   try {
     const data = JSON.parse(fs.readFileSync(p, "utf8"));
@@ -166,8 +170,7 @@ export function listGroups(cfg: PrismConfig): string[] {
 }
 
 export function setInstanceGroup(cfg: PrismConfig, id: string, group: string): void {
-  const inInstances = path.join(instancesDir(cfg.dataDir), "instgroups.json");
-  const p = fs.existsSync(inInstances) ? inInstances : inInstances;
+  const p = instGroupsPath(cfg);
   let data: { formatVersion: number; groups: Record<string, { hidden?: boolean; instances?: string[] }> } =
     { formatVersion: 1, groups: {} };
   if (fs.existsSync(p)) {
@@ -199,11 +202,12 @@ export function cloneInstance(cfg: PrismConfig, id: string, newName: string) {
   requireWritable(cfg);
   const src = instanceDir(cfg.dataDir, id);
   if (!fs.existsSync(src)) throw new Error(`instance not found: ${id}`);
-  const newId = newName.replace(/[\\/:*?"<>|]/g, "_").trim();
-  if (!newId) throw new Error("new name is empty after sanitizing");
+  const newId = sanitizeFileName(newName, "new name");
   const dest = instanceDir(cfg.dataDir, newId);
   if (fs.existsSync(dest)) throw new Error(`instance already exists: ${newId}`);
-  fs.cpSync(src, dest, { recursive: true });
+  // Resolve symlinks on the source root so cloning a symlinked/NAS instance
+  // creates an independent copy instead of copying the symlink itself.
+  fs.cpSync(fs.realpathSync(src), dest, { recursive: true });
   // Point the copy at its new name.
   const cfgPath = path.join(dest, "instance.cfg");
   if (fs.existsSync(cfgPath)) {
@@ -252,19 +256,14 @@ export function exportInstanceZip(cfg: PrismConfig, id: string, output?: string)
     return name.endsWith(".log") || name === "session.lock" || name.endsWith(".lck");
   };
   const zip = new AdmZip();
-  const walk = (dir: string) => {
-    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, e.name);
-      const rel = path.relative(root, full);
-      if (skip(rel)) continue;
-      if (e.isDirectory()) walk(full);
-      else if (e.isFile()) {
-        const parent = path.dirname(rel);
-        zip.addLocalFile(full, parent === "." ? "" : parent.replace(/\\/g, "/"));
-      }
-    }
-  };
-  walk(root);
+  walkFiles(
+    root,
+    (full, rel) => {
+      const parent = path.posix.dirname(rel);
+      zip.addLocalFile(full, parent === "." ? "" : parent);
+    },
+    (rel) => skip(rel),
+  );
   zip.writeZip(dest);
   audit(cfg, "export_instance", id, { format: "zip", output: dest });
   return { id, format: "zip", output: dest, viaBridge: false };

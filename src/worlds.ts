@@ -3,7 +3,8 @@ import path from "node:path";
 import zlib from "node:zlib";
 import AdmZip from "adm-zip";
 import nbt from "prismarine-nbt";
-import { instanceDir, mcpHome, type PrismConfig } from "./config.js";
+import { gameDir, instanceDir, mcpHome, type PrismConfig } from "./config.js";
+import { assertSafeName, isDirectoryFollowingLinks, sanitizeFileName } from "./fs-utils.js";
 import { audit, backupFiles, requireWritable } from "./safety.js";
 
 // Read-only world inspection (level.dat) plus options.txt get/set.
@@ -11,7 +12,7 @@ import { audit, backupFiles, requireWritable } from "./safety.js";
 // (gamerules live in the NBT; a wrong write corrupts the world).
 
 function savesDir(cfg: PrismConfig, instanceId: string): string {
-  return path.join(instanceDir(cfg.dataDir, instanceId), "minecraft", "saves");
+  return path.join(gameDir(cfg.dataDir, instanceId), "saves");
 }
 
 interface LevelData {
@@ -41,9 +42,10 @@ async function readLevel(worldDir: string): Promise<LevelData> {
     difficulty: num(data.Difficulty?.value),
     dataVersion: num(data.DataVersion?.value),
     seed: data.WorldGenSettings?.value?.seed?.value?.toString() ?? data.RandomSeed?.value?.toString(),
-    lastPlayed: data.LastPlayed?.value
-      ? new Date(Number(data.LastPlayed.value)).toISOString()
-      : undefined,
+    lastPlayed: (() => {
+      const ms = data.LastPlayed?.value !== undefined ? Number(data.LastPlayed.value) : NaN;
+      return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : undefined;
+    })(),
     generatorName: str(data.generatorName?.value),
   };
 }
@@ -53,8 +55,8 @@ export async function listWorlds(cfg: PrismConfig, instanceId: string) {
   if (!fs.existsSync(dir)) return [];
   const out = [];
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (!e.isDirectory()) continue;
     const wd = path.join(dir, e.name);
+    if (!isDirectoryFollowingLinks(wd, e)) continue;
     if (!fs.existsSync(path.join(wd, "level.dat"))) continue;
     try {
       out.push({ folder: e.name, ...(await readLevel(wd)) });
@@ -66,9 +68,7 @@ export async function listWorlds(cfg: PrismConfig, instanceId: string) {
 }
 
 export async function getWorld(cfg: PrismConfig, instanceId: string, world: string) {
-  if (world.includes("/") || world.includes("\\") || world.includes("..")) {
-    throw new Error("invalid world name");
-  }
+  assertSafeName(world, "world name");
   const wd = path.join(savesDir(cfg, instanceId), world);
   if (!fs.existsSync(path.join(wd, "level.dat"))) throw new Error(`world not found: ${world}`);
   return { folder: world, dir: wd, ...(await readLevel(wd)) };
@@ -77,7 +77,7 @@ export async function getWorld(cfg: PrismConfig, instanceId: string, world: stri
 // ---- options.txt (key:value lines) ----
 
 function optionsPath(cfg: PrismConfig, instanceId: string): string {
-  return path.join(instanceDir(cfg.dataDir, instanceId), "minecraft", "options.txt");
+  return path.join(gameDir(cfg.dataDir, instanceId), "options.txt");
 }
 
 export function getOptions(cfg: PrismConfig, instanceId: string): Record<string, string> {
@@ -93,8 +93,14 @@ export function getOptions(cfg: PrismConfig, instanceId: string): Record<string,
 
 export function setOption(cfg: PrismConfig, instanceId: string, key: string, value: string) {
   requireWritable(cfg);
+  if (!key || /[\r\n:]/.test(key) || /[\r\n]/.test(value)) {
+    throw new Error("options.txt key must be non-empty without ':' or newlines, and value must not contain newlines");
+  }
+  const inst = instanceDir(cfg.dataDir, instanceId);
+  if (!fs.existsSync(inst)) throw new Error(`instance not found: ${instanceId}`);
   const p = optionsPath(cfg, instanceId);
   const lines = fs.existsSync(p) ? fs.readFileSync(p, "utf8").split(/\r?\n/) : [];
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
   backupFiles(cfg, [p]);
   let found = false;
   const next = lines.map((line) => {
@@ -107,20 +113,20 @@ export function setOption(cfg: PrismConfig, instanceId: string, key: string, val
   });
   if (!found) next.push(`${key}:${value}`);
   fs.mkdirSync(path.dirname(p), { recursive: true });
-  fs.writeFileSync(p, next.join("\n"), "utf8");
+  fs.writeFileSync(p, next.join("\n") + "\n", "utf8");
   audit(cfg, "set_option", instanceId, { key, value });
   return { key, value };
 }
 
 export function copyWorld(cfg: PrismConfig, instanceId: string, world: string, newName: string) {
   requireWritable(cfg);
+  assertSafeName(world, "world name");
   const src = path.join(savesDir(cfg, instanceId), world);
   if (!fs.existsSync(path.join(src, "level.dat"))) throw new Error(`world not found: ${world}`);
-  const safe = newName.replace(/[\\/:*?"<>|]/g, "_").trim();
-  if (!safe) throw new Error("new name is empty after sanitizing");
+  const safe = sanitizeFileName(newName, "new world name");
   const dest = path.join(savesDir(cfg, instanceId), safe);
   if (fs.existsSync(dest)) throw new Error(`world already exists: ${safe}`);
-  fs.cpSync(src, dest, { recursive: true });
+  fs.cpSync(fs.realpathSync(src), dest, { recursive: true });
   // The copy must not inherit a stale session lock from the source world.
   fs.rmSync(path.join(dest, "session.lock"), { force: true });
   audit(cfg, "copy_world", instanceId, { world, newName: safe });
@@ -129,6 +135,7 @@ export function copyWorld(cfg: PrismConfig, instanceId: string, world: string, n
 
 export function backupWorld(cfg: PrismConfig, instanceId: string, world: string) {
   requireWritable(cfg);
+  assertSafeName(world, "world name");
   const src = path.join(savesDir(cfg, instanceId), world);
   if (!fs.existsSync(path.join(src, "level.dat"))) throw new Error(`world not found: ${world}`);
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");

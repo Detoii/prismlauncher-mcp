@@ -1,8 +1,9 @@
-import { createHash } from "node:crypto";
-import AdmZip from "adm-zip";
 import fs from "node:fs";
 import path from "node:path";
-import { instanceDir, mcpHome, type PrismConfig } from "./config.js";
+import AdmZip from "adm-zip";
+import { gameDir, globalCfgPath, instanceDir, instanceGameDir, mcpHome, type PrismConfig } from "./config.js";
+import { assertSafeName, clampInt, resolveContainedPath, sha1, USER_AGENT, walkFiles } from "./fs-utils.js";
+import { parsePackwizToml, removeIndexEntriesForFile } from "./packwiz.js";
 import { parseIni, iniGet } from "./ini.js";
 import { audit, backupFiles, requireWritable } from "./safety.js";
 import { readInstalledIds } from "./modrinth.js";
@@ -24,7 +25,7 @@ import { readInstalledIds } from "./modrinth.js";
 const API = "https://api.curseforge.com/v1";
 const GAME_ID = 432; // Minecraft
 const MOD_CLASS_ID = 6; // Mods
-const UA = "prismlauncher-mcp (https://github.com/KeiNodens/prismlauncher-mcp)";
+const UA = USER_AGENT;
 
 const LOADER_TYPE: Record<string, number> = {
   forge: 1,
@@ -33,17 +34,13 @@ const LOADER_TYPE: Record<string, number> = {
   neoforge: 6,
 };
 
-function sha1(buf: Buffer): string {
-  return createHash("sha1").update(buf).digest("hex");
-}
-
 interface GlobalCfg {
   flameKey?: string;
   fallbackMrBlocked: boolean;
 }
 
 function readGlobalCfg(cfg: PrismConfig): GlobalCfg {
-  const cfgPath = path.join(cfg.dataDir, "prismlauncher.cfg");
+  const cfgPath = globalCfgPath(cfg.dataDir);
   if (!fs.existsSync(cfgPath)) return { fallbackMrBlocked: false };
   const ini = parseIni(fs.readFileSync(cfgPath, "utf8"));
   const key = iniGet(ini, "General", "FlameKeyOverride")?.trim();
@@ -51,14 +48,19 @@ function readGlobalCfg(cfg: PrismConfig): GlobalCfg {
   return { flameKey: key || undefined, fallbackMrBlocked: fb === "true" };
 }
 
+function missingCfKeyError(cfg: PrismConfig): Error {
+  const cfgName = path.basename(globalCfgPath(cfg.dataDir));
+  return new Error(
+    `No CurseForge API key: FlameKeyOverride in ${cfgName} is empty. ` +
+      "The user must set their own key (Launcher Settings > APIs). " +
+      "Do not ask them to paste the key into chat.",
+  );
+}
+
 async function cfPost<T>(cfg: PrismConfig, apiPath: string, bodyObj: unknown): Promise<T> {
   const { flameKey } = readGlobalCfg(cfg);
   if (!flameKey) {
-    throw new Error(
-      "No CurseForge API key: FlameKeyOverride in prismlauncher.cfg is empty. " +
-        "The user must set their own key (Prism Settings > APIs, or tools/setup-cf-key.ps1). " +
-        "Do not ask them to paste the key into chat.",
-    );
+    throw missingCfKeyError(cfg);
   }
   const res = await fetch(`${API}${apiPath}`, {
     method: "POST",
@@ -82,30 +84,41 @@ export function isCfPickDowngrade(files: CfFile[], currentFileId: number, picked
   if (picked.id === currentFileId) return false;
   const current = files.find((f) => f.id === currentFileId);
   if (!current) return false;
+  const pickedMs = Date.parse(picked.fileDate);
+  const currentMs = Date.parse(current.fileDate);
+  if (Number.isFinite(pickedMs) && Number.isFinite(currentMs)) {
+    return pickedMs <= currentMs;
+  }
   return picked.fileDate <= current.fileDate;
 }
 
-export function cfFingerprint(buf: Buffer): number {  const M = 0x5bd1e995;
-  const bytes: number[] = [];
-  for (const b of buf) if (b !== 9 && b !== 10 && b !== 13 && b !== 32) bytes.push(b);
-  const len = bytes.length;
-  let h = (1 ^ len) >>> 0;
-  let i = 0;
-  let remaining = len;
-  while (remaining >= 4) {
-    let k = (bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) | (bytes[i + 3] << 24)) >>> 0;
-    k = Math.imul(k, M) >>> 0;
-    k = (k ^ (k >>> 24)) >>> 0;
-    k = Math.imul(k, M) >>> 0;
-    h = Math.imul(h, M) >>> 0;
-    h = (h ^ k) >>> 0;
-    i += 4;
-    remaining -= 4;
+export function cfFingerprint(buf: Buffer): number {
+  const M = 0x5bd1e995;
+  let len = 0;
+  for (let i = 0; i < buf.length; i++) {
+    const b = buf[i];
+    if (b !== 9 && b !== 10 && b !== 13 && b !== 32) len++;
   }
-  if (remaining === 3) h = (h ^ (bytes[i + 2] << 16)) >>> 0;
-  if (remaining >= 2) h = (h ^ (bytes[i + 1] << 8)) >>> 0;
-  if (remaining >= 1) {
-    h = (h ^ bytes[i]) >>> 0;
+  let h = (1 ^ len) >>> 0;
+  let k = 0;
+  let shift = 0;
+  for (let i = 0; i < buf.length; i++) {
+    const b = buf[i];
+    if (b === 9 || b === 10 || b === 13 || b === 32) continue;
+    k = (k | (b << shift)) >>> 0;
+    shift += 8;
+    if (shift === 32) {
+      k = Math.imul(k, M) >>> 0;
+      k = (k ^ (k >>> 24)) >>> 0;
+      k = Math.imul(k, M) >>> 0;
+      h = Math.imul(h, M) >>> 0;
+      h = (h ^ k) >>> 0;
+      k = 0;
+      shift = 0;
+    }
+  }
+  if (shift > 0) {
+    h = (h ^ k) >>> 0;
     h = Math.imul(h, M) >>> 0;
   }
   h = (h ^ (h >>> 13)) >>> 0;
@@ -128,16 +141,42 @@ export async function lookupCfFingerprints(
   fileNames: string[],
 ): Promise<CfFingerprintHit[]> {
   if (fileNames.length === 0) return [];
-  const fingerprints = fileNames.map((f) => cfFingerprint(fs.readFileSync(path.join(modsDir, f))));
-  const data = await cfPost<{ exactMatches?: { file: { id: number; modId: number; fileName: string } }[] }>(
-    cfg,
-    "/fingerprints",
-    { fingerprints },
-  );
+  const fpToFiles = new Map<number, string[]>();
+  for (const f of fileNames) {
+    const fp = cfFingerprint(fs.readFileSync(path.join(modsDir, f)));
+    const arr = fpToFiles.get(fp);
+    if (arr) arr.push(f);
+    else fpToFiles.set(fp, [f]);
+  }
+  const fingerprints = [...fpToFiles.keys()];
+  const data = await cfPost<{
+    exactMatches?: { file: { id: number; modId: number; fileName: string; fileFingerprint?: number } }[];
+  }>(cfg, "/fingerprints", { fingerprints });
   const wanted = new Set(fileNames);
-  return (data.exactMatches ?? [])
-    .map((m) => ({ file: m.file.fileName, modId: m.file.modId, fileId: m.file.id }))
-    .filter((hit) => wanted.has(hit.file));
+  const hits: CfFingerprintHit[] = [];
+  const emitted = new Set<string>();
+  for (const m of data.exactMatches ?? []) {
+    const matchedLocal =
+      m.file.fileFingerprint !== undefined ? fpToFiles.get(m.file.fileFingerprint) : undefined;
+    if (matchedLocal && matchedLocal.length > 0) {
+      for (const localName of matchedLocal) {
+        if (emitted.has(localName)) continue;
+        emitted.add(localName);
+        hits.push({ file: localName, modId: m.file.modId, fileId: m.file.id });
+      }
+      continue;
+    }
+    const fallbackName = wanted.has(m.file.fileName)
+      ? m.file.fileName
+      : wanted.has(`${m.file.fileName}.disabled`)
+        ? `${m.file.fileName}.disabled`
+        : undefined;
+    if (fallbackName && !emitted.has(fallbackName)) {
+      emitted.add(fallbackName);
+      hits.push({ file: fallbackName, modId: m.file.modId, fileId: m.file.id });
+    }
+  }
+  return hits;
 }
 
 export async function getCfModsByIds(cfg: PrismConfig, ids: number[]): Promise<CfMod[]> {
@@ -148,11 +187,7 @@ export async function getCfModsByIds(cfg: PrismConfig, ids: number[]): Promise<C
 async function cfFetch<T>(cfg: PrismConfig, apiPath: string): Promise<T> {
   const { flameKey } = readGlobalCfg(cfg);
   if (!flameKey) {
-    throw new Error(
-      "No CurseForge API key: FlameKeyOverride in prismlauncher.cfg is empty. " +
-        "The user must set their own key (Prism Settings > APIs, or tools/setup-cf-key.ps1). " +
-        "Do not ask them to paste the key into chat.",
-    );
+    throw missingCfKeyError(cfg);
   }
   const res = await fetch(`${API}${apiPath}`, {
     headers: { "x-api-key": flameKey, Accept: "application/json", "User-Agent": UA },
@@ -248,7 +283,7 @@ export async function searchModsCf(
     gameId: String(GAME_ID),
     classId: String(MOD_CLASS_ID),
     searchFilter: args.query,
-    pageSize: String(Math.min(args.pageSize ?? 10, 50)),
+    pageSize: String(clampInt(args.pageSize, 10, 1, 50)),
     sortField: "2", // popularity
     sortOrder: "desc",
   });
@@ -316,6 +351,7 @@ export interface BlockedRecord {
 }
 
 function blockedPath(cfg: PrismConfig, instanceId: string): string {
+  assertSafeName(instanceId, "instance id");
   return path.join(mcpHome(cfg.dataDir), "blocked", `${instanceId}.json`);
 }
 
@@ -350,11 +386,13 @@ function writeCfIndexFile(
   indexDir: string,
   slug: string,
   fileName: string,
-  file: CfFile,
+  fileId: number,
   modId: number,
   downloadUrl: string,
-): void {
+  sha1Hash?: string,
+): string {
   fs.mkdirSync(indexDir, { recursive: true });
+  const safeSlug = slug.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || `mod-${modId}`;
   const toml = [
     `name = ${JSON.stringify(fileName.replace(/\.jar$/i, ""))}`,
     `filename = ${JSON.stringify(fileName)}`,
@@ -363,15 +401,17 @@ function writeCfIndexFile(
     `[download]`,
     `url = ${JSON.stringify(downloadUrl)}`,
     `hash-format = "sha1"`,
-    `hash = ${JSON.stringify(fileSha1(file) ?? "")}`,
+    `hash = ${JSON.stringify(sha1Hash ?? "")}`,
     ``,
     `[update]`,
     `[update.curseforge]`,
-    `file-id = ${file.id}`,
+    `file-id = ${fileId}`,
     `project-id = ${modId}`,
     ``,
   ].join("\n");
-  fs.writeFileSync(path.join(indexDir, `${slug}.pw.toml`), toml, "utf8");
+  const indexFile = `${safeSlug}.pw.toml`;
+  fs.writeFileSync(path.join(indexDir, indexFile), toml, "utf8");
+  return indexFile;
 }
 
 async function downloadVerified(url: string, expectedSha1?: string): Promise<Buffer> {
@@ -396,7 +436,7 @@ async function modrinthUrlBySha1(hash: string): Promise<string | undefined> {
 }
 
 export interface CfInstallOutcome {
-  installed: { mod: string; file: string; via?: string }[];
+  installed: { mod: string; file: string; via?: string; indexFile?: string }[];
   blocked: BlockedRecord[];
   skippedOptionalDeps: string[];
   unresolvedDeps: string[];
@@ -419,49 +459,85 @@ async function installCfFile(
   out: CfInstallOutcome,
   ctx: CfCtx,
   depth: number,
+  resolveDeps = true,
 ): Promise<void> {
-  const expected = fileSha1(file);
-  if (isBlocked(file)) {
-    // Try the Modrinth sha1 fallback first when the user enabled it in Prism.
-    if (readGlobalCfg(cfg).fallbackMrBlocked && expected) {
-      const mrUrl = await modrinthUrlBySha1(expected);
-      if (mrUrl) {
-        const buf = await downloadVerified(mrUrl, expected);
-        const target = path.join(modsDir, file.fileName);
-        if (fs.existsSync(target)) backupFiles(cfg, [target]);
-        fs.writeFileSync(target, buf);
-        writeCfIndexFile(path.join(modsDir, ".index"), mod.slug, file.fileName, file, mod.id, mrUrl);
-        out.installed.push({ mod: mod.name, file: file.fileName, via: "modrinth-sha1-fallback" });
-        ctx.visited.set(mod.id, file.id);
-        await installDeps(cfg, instanceId, modsDir, file, out, ctx, depth);
-        return;
-      }
-    }
-    const rec: BlockedRecord = {
-      modId: mod.id,
-      fileId: file.id,
-      modName: mod.name,
-      fileName: file.fileName,
-      sha1: expected,
-      url: modPageDownloadUrl(mod.slug, file.id),
-      recordedAt: new Date().toISOString(),
-    };
-    recordBlocked(cfg, instanceId, rec);
-    out.blocked.push(rec);
-    return;
-  }
-  const target = path.join(modsDir, file.fileName);
-  if (expected && fs.existsSync(target) && sha1(fs.readFileSync(target)) === expected) {
-    out.installed.push({ mod: mod.name, file: file.fileName, via: "already-present" });
-  } else {
-    const buf = await downloadVerified(file.downloadUrl as string, expected);
-    if (fs.existsSync(target)) backupFiles(cfg, [target]);
-    fs.writeFileSync(target, buf);
-    writeCfIndexFile(path.join(modsDir, ".index"), mod.slug, file.fileName, file, mod.id, file.downloadUrl as string);
-    out.installed.push({ mod: mod.name, file: file.fileName });
-  }
+  assertSafeName(file.fileName, "mod file name");
+  const prevVisited = ctx.visited.get(mod.id);
+  if (prevVisited === file.id) return;
+  // Claim mod.id before awaiting network I/O so concurrent workers in
+  // importModpackCf do not download and write the same mod simultaneously.
   ctx.visited.set(mod.id, file.id);
-  await installDeps(cfg, instanceId, modsDir, file, out, ctx, depth);
+  try {
+    const expected = fileSha1(file);
+    if (isBlocked(file)) {
+      // Try the Modrinth sha1 fallback first when the user enabled it in launcher settings.
+      if (readGlobalCfg(cfg).fallbackMrBlocked && expected) {
+        const mrUrl = await modrinthUrlBySha1(expected);
+        if (mrUrl) {
+          const buf = await downloadVerified(mrUrl, expected);
+          const target = path.join(modsDir, file.fileName);
+          if (fs.existsSync(target)) backupFiles(cfg, [target]);
+          fs.writeFileSync(target, buf);
+          const indexFile = writeCfIndexFile(
+            path.join(modsDir, ".index"),
+            mod.slug,
+            file.fileName,
+            file.id,
+            mod.id,
+            mrUrl,
+            expected,
+          );
+          out.installed.push({ mod: mod.name, file: file.fileName, via: "modrinth-sha1-fallback", indexFile });
+          if (resolveDeps) await installDeps(cfg, instanceId, modsDir, file, out, ctx, depth);
+          return;
+        }
+      }
+      const rec: BlockedRecord = {
+        modId: mod.id,
+        fileId: file.id,
+        modName: mod.name,
+        fileName: file.fileName,
+        sha1: expected,
+        url: modPageDownloadUrl(mod.slug, file.id),
+        recordedAt: new Date().toISOString(),
+      };
+      recordBlocked(cfg, instanceId, rec);
+      out.blocked.push(rec);
+      return;
+    }
+    const target = path.join(modsDir, file.fileName);
+    if (expected && fs.existsSync(target) && sha1(fs.readFileSync(target)) === expected) {
+      const indexFile = writeCfIndexFile(
+        path.join(modsDir, ".index"),
+        mod.slug,
+        file.fileName,
+        file.id,
+        mod.id,
+        file.downloadUrl as string,
+        expected,
+      );
+      out.installed.push({ mod: mod.name, file: file.fileName, via: "already-present", indexFile });
+    } else {
+      const buf = await downloadVerified(file.downloadUrl as string, expected);
+      if (fs.existsSync(target)) backupFiles(cfg, [target]);
+      fs.writeFileSync(target, buf);
+      const indexFile = writeCfIndexFile(
+        path.join(modsDir, ".index"),
+        mod.slug,
+        file.fileName,
+        file.id,
+        mod.id,
+        file.downloadUrl as string,
+        expected,
+      );
+      out.installed.push({ mod: mod.name, file: file.fileName, indexFile });
+    }
+    if (resolveDeps) await installDeps(cfg, instanceId, modsDir, file, out, ctx, depth);
+  } catch (err) {
+    if (prevVisited === undefined) ctx.visited.delete(mod.id);
+    else ctx.visited.set(mod.id, prevVisited);
+    throw err;
+  }
 }
 
 async function cfTitle(cfg: PrismConfig, ctx: CfCtx, modId: number): Promise<string> {
@@ -554,7 +630,7 @@ export async function installModCf(
     }
     file = picked;
   }
-  const modsDir = path.join(instDir, "minecraft", "mods");
+  const modsDir = path.join(instanceGameDir(instDir), "mods");
   fs.mkdirSync(modsDir, { recursive: true });
   const out: CfInstallOutcome = {
     installed: [],
@@ -592,52 +668,33 @@ export async function resolveBlockedMods(
   const records = loadBlocked(cfg, instanceId);
   if (records.length === 0) return { resolved: [], remaining: [], note: "no pending blocked mods" };
   const bySha = new Map(records.filter((r) => r.sha1).map((r) => [r.sha1 as string, r]));
-  const modsDir = path.join(instanceDir(cfg.dataDir, instanceId), "minecraft", "mods");
+  const modsDir = path.join(gameDir(cfg.dataDir, instanceId), "mods");
   fs.mkdirSync(modsDir, { recursive: true });
 
+  if (!fs.existsSync(folder)) throw new Error(`folder not found: ${folder}`);
   const candidates: string[] = [];
-  const walk = (dir: string) => {
-    for (const name of fs.readdirSync(dir)) {
-      const p = path.join(dir, name);
-      if (fs.statSync(p).isDirectory()) walk(p);
-      else if (name.toLowerCase().endsWith(".jar")) candidates.push(p);
-    }
-  };
-  walk(folder);
+  walkFiles(folder, (p) => {
+    if (p.toLowerCase().endsWith(".jar")) candidates.push(p);
+  });
 
   const resolved: { fileName: string; from: string }[] = [];
   const done = new Set<number>();
   for (const cand of candidates) {
-    const digest = sha1(fs.readFileSync(cand));
+    let digest: string;
+    try {
+      digest = sha1(fs.readFileSync(cand));
+    } catch {
+      continue;
+    }
     const rec = bySha.get(digest);
     if (!rec || done.has(rec.fileId)) continue;
+    assertSafeName(rec.fileName, "mod file name");
     const target = path.join(modsDir, rec.fileName);
     if (fs.existsSync(target)) backupFiles(cfg, [target]);
     fs.copyFileSync(cand, target);
     // Minimal index entry so list_mods/update bookkeeping sees the file.
-    const indexDir = path.join(modsDir, ".index");
-    fs.mkdirSync(indexDir, { recursive: true });
-    const slug = rec.modName.toLowerCase().replace(/[^a-z0-9]+/g, "-");
-    fs.writeFileSync(
-      path.join(indexDir, `${slug}.pw.toml`),
-      [
-        `name = ${JSON.stringify(rec.fileName.replace(/\.jar$/i, ""))}`,
-        `filename = ${JSON.stringify(rec.fileName)}`,
-        `side = "both"`,
-        ``,
-        `[download]`,
-        `url = ${JSON.stringify(rec.url)}`,
-        `hash-format = "sha1"`,
-        `hash = ${JSON.stringify(rec.sha1)}`,
-        ``,
-        `[update]`,
-        `[update.curseforge]`,
-        `file-id = ${rec.fileId}`,
-        `project-id = ${rec.modId}`,
-        ``,
-      ].join("\n"),
-      "utf8",
-    );
+    const slug = rec.modName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || `mod-${rec.modId}`;
+    writeCfIndexFile(path.join(modsDir, ".index"), slug, rec.fileName, rec.fileId, rec.modId, rec.url, rec.sha1);
     done.add(rec.fileId);
     resolved.push({ fileName: rec.fileName, from: cand });
   }
@@ -675,7 +732,8 @@ export async function importModpackCf(cfg: PrismConfig, zipPath: string, nameOve
   const manifest = JSON.parse(manifestEntry.getData().toString("utf8")) as CfManifest;
   if (!manifest.minecraft?.version) throw new Error("manifest has no minecraft.version");
 
-  const primaryLoader = manifest.minecraft.modLoaders.find((l) => l.primary) ?? manifest.minecraft.modLoaders[0];
+  const modLoaders = manifest.minecraft.modLoaders ?? [];
+  const primaryLoader = modLoaders.find((l) => l.primary) ?? modLoaders[0];
   const parsed = primaryLoader ? parseCfLoader(primaryLoader.id) : undefined;
   const { createInstance } = await import("./instances.js");
   const created = await createInstance(cfg, {
@@ -685,7 +743,7 @@ export async function importModpackCf(cfg: PrismConfig, zipPath: string, nameOve
     loaderVersion: parsed?.version || undefined,
   });
   const instDir = instanceDir(cfg.dataDir, created.id);
-  const mcDir = path.join(instDir, "minecraft");
+  const mcDir = instanceGameDir(instDir);
   const modsDir = path.join(mcDir, "mods");
   fs.mkdirSync(modsDir, { recursive: true });
 
@@ -701,7 +759,7 @@ export async function importModpackCf(cfg: PrismConfig, zipPath: string, nameOve
   const ctx: CfCtx = { visited: new Map(), titles: new Map() };
   const skippedOptional: string[] = [];
 
-  const entries = manifest.files;
+  const entries = manifest.files ?? [];
   let cursor = 0;
   const worker = async () => {
     while (cursor < entries.length) {
@@ -715,7 +773,10 @@ export async function importModpackCf(cfg: PrismConfig, zipPath: string, nameOve
         ctx.titles.set(mod.id, mod.name);
         const file = await cfFetch<CfFile>(cfg, `/mods/${entry.projectID}/files/${entry.fileID}`);
         if (ctx.visited.get(mod.id) === file.id) continue;
-        await installCfFile(cfg, created.id, modsDir, mod, file, out, ctx, 0);
+        // CurseForge manifest.json already pins every mod and library at its
+        // exact (projectID, fileID), so do not recursively resolve latest deps
+        // (which would install unpinned duplicates alongside manifest files).
+        await installCfFile(cfg, created.id, modsDir, mod, file, out, ctx, 0, false);
       } catch (e) {
         out.unresolvedDeps.push(`project ${entry.projectID}: ${e instanceof Error ? e.message : String(e)}`);
       }
@@ -724,18 +785,26 @@ export async function importModpackCf(cfg: PrismConfig, zipPath: string, nameOve
   await Promise.all([worker(), worker(), worker(), worker()]);
 
   // Overrides: the pack's overrides folder goes into the instance minecraft dir.
-  const overridesRoot = (manifest.overrides ?? "overrides").replace(/\/$/, "");
+  const overridesRoot = (manifest.overrides ?? "overrides").replace(/[\\/]+$/, "");
   let overrideFiles = 0;
   for (const e of zip.getEntries()) {
     if (e.isDirectory) continue;
-    if (!e.entryName.startsWith(overridesRoot + "/")) continue;
-    const rel = e.entryName.slice(overridesRoot.length + 1);
-    const dest = path.join(mcDir, ...rel.split("/"));
-    if (!dest.startsWith(mcDir)) continue; // path traversal guard
+    const entryName = e.entryName.replace(/\\/g, "/");
+    if (!entryName.startsWith(overridesRoot + "/")) continue;
+    const rel = entryName.slice(overridesRoot.length + 1);
+    let dest: string;
+    try {
+      dest = resolveContainedPath(mcDir, rel);
+    } catch {
+      continue; // path traversal guard
+    }
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.writeFileSync(dest, e.getData());
     overrideFiles++;
   }
+
+  const installedIds = readInstalledIds(modsDir);
+  out.incompatibleWarnings = out.declaredIncompatibles.filter((d) => installedIds.has(String(d.modId)));
 
   const status = out.blocked.length === 0 ? "installed" : out.installed.length === 0 ? "blocked" : "partial_blocked";
   audit(cfg, "import_modpack_cf", created.id, {
@@ -772,13 +841,14 @@ export interface CfIndexEntry {
 }
 
 export function parseCfIndex(text: string, slug: string): CfIndexEntry | undefined {
-  const section = /\[update\.curseforge\]([\s\S]*)$/.exec(text);
-  if (!section) return undefined;
-  const fileId = /file-id\s*=\s*(\d+)/.exec(section[1]);
-  const projectId = /project-id\s*=\s*(\d+)/.exec(section[1]);
-  const fileName = /^filename\s*=\s*"([^"]+)"/m.exec(text);
-  if (!fileId || !projectId || !fileName) return undefined;
-  return { slug, fileName: fileName[1], fileId: Number(fileId[1]), projectId: Number(projectId[1]) };
+  const parsed = parsePackwizToml(text);
+  if (!parsed.curseforge || !parsed.filename) return undefined;
+  return {
+    slug,
+    fileName: parsed.filename,
+    fileId: parsed.curseforge.fileId,
+    projectId: parsed.curseforge.projectId,
+  };
 }
 
 export function readCfIndexEntries(modsDir: string): CfIndexEntry[] {
@@ -793,9 +863,23 @@ export function readCfIndexEntries(modsDir: string): CfIndexEntry[] {
   return out;
 }
 
+export function resolveModFileOnDisk(modsDir: string, fileName: string): { file: string; disabled: boolean } | undefined {
+  const base = fileName.replace(/\.disabled$/, "");
+  try {
+    const enabledPath = resolveContainedPath(modsDir, base);
+    if (fs.existsSync(enabledPath)) return { file: base, disabled: false };
+    const disabledPath = resolveContainedPath(modsDir, `${base}.disabled`);
+    if (fs.existsSync(disabledPath)) return { file: `${base}.disabled`, disabled: true };
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 export async function checkModUpdatesCf(cfg: PrismConfig, instanceId: string) {
-  const modsDir = path.join(instanceDir(cfg.dataDir, instanceId), "minecraft", "mods");
-  const entries = readCfIndexEntries(modsDir);
+  const modsDir = path.join(gameDir(cfg.dataDir, instanceId), "mods");
+  // Ignore orphaned .pw.toml entries whose jar no longer exists on disk.
+  const entries = readCfIndexEntries(modsDir).filter((e) => resolveModFileOnDisk(modsDir, e.fileName) !== undefined);
   const { getInstance } = await import("./instances.js");
   const inst = getInstance(cfg, instanceId);
   const updates: unknown[] = [];
@@ -876,7 +960,7 @@ export async function checkModUpdatesCf(cfg: PrismConfig, instanceId: string) {
 
 export async function updateModCf(cfg: PrismConfig, instanceId: string, slugOrProjectId: string) {
   requireWritable(cfg);
-  const modsDir = path.join(instanceDir(cfg.dataDir, instanceId), "minecraft", "mods");
+  const modsDir = path.join(gameDir(cfg.dataDir, instanceId), "mods");
   const entries = readCfIndexEntries(modsDir);
   let entry = entries.find((e) => e.slug === slugOrProjectId) ?? entries.find((e) => String(e.projectId) === slugOrProjectId);
   if (!entry) {
@@ -899,17 +983,61 @@ export async function updateModCf(cfg: PrismConfig, instanceId: string, slugOrPr
     }
   }
   if (!entry) throw new Error(`no CurseForge-installed mod matches: ${slugOrProjectId}`);
-  const result = await installModCf(cfg, instanceId, { modId: entry.projectId });
-  const newFile = result.installed.find((i) => i.file !== entry.fileName)?.file ?? result.installed[0]?.file;
-  let removedOld: string | undefined;
-  if (newFile && newFile !== entry.fileName) {
-    const oldPath = path.join(modsDir, entry.fileName);
-    if (fs.existsSync(oldPath)) {
-      backupFiles(cfg, [oldPath]);
-      fs.rmSync(oldPath);
-      removedOld = entry.fileName;
+  // Guard against downgrading (e.g. currently on a newer beta) or redundant reinstalls.
+  const { getInstance } = await import("./instances.js");
+  const inst = getInstance(cfg, instanceId);
+  const files = await fetchFilesFiltered(cfg, entry.projectId, inst.mcVersion, inst.loader);
+  const picked = selectCfFile(files, inst.mcVersion, inst.loader);
+  if (!picked) {
+    throw new Error(
+      `no CurseForge file of ${entry.slug} matches ${inst.mcVersion} / ${inst.loader ?? "any loader"} (checked ${files.length} files)`,
+    );
+  }
+  if (picked.id === entry.fileId || isCfPickDowngrade(files, entry.fileId, picked)) {
+    return { slug: entry.slug, previousFile: entry.fileName, updated: false, fileId: entry.fileId };
+  }
+  const oldOnDisk = resolveModFileOnDisk(modsDir, entry.fileName);
+  const wasDisabled = oldOnDisk?.disabled ?? entry.fileName.endsWith(".disabled");
+  const baseOld = entry.fileName.replace(/\.disabled$/, "");
+
+  const result = await installModCf(cfg, instanceId, { modId: entry.projectId, fileId: picked.id });
+  const primary = result.installed[0];
+  if (!primary?.file) {
+    audit(cfg, "update_mod_cf", instanceId, { slug: entry.slug, from: entry.fileId, to: picked.id, updated: false, status: result.status });
+    return { slug: entry.slug, previousFile: oldOnDisk?.file ?? entry.fileName, updated: false, ...result };
+  }
+
+  let finalNewFile = primary.file;
+  if (wasDisabled) {
+    // Preserve disabled state when updating a disabled CurseForge mod.
+    const installedPath = resolveContainedPath(modsDir, primary.file);
+    const disabledDest = resolveContainedPath(modsDir, `${primary.file}.disabled`);
+    if (fs.existsSync(installedPath)) {
+      if (fs.existsSync(disabledDest)) backupFiles(cfg, [disabledDest]);
+      fs.renameSync(installedPath, disabledDest);
+      finalNewFile = `${primary.file}.disabled`;
+      primary.file = finalNewFile;
     }
   }
-  audit(cfg, "update_mod_cf", instanceId, { slug: entry.slug, from: entry.fileId, removedOld });
-  return { slug: entry.slug, previousFile: entry.fileName, removedOld, ...result };
+
+  let removedOld: string | undefined;
+  const oldFileName = oldOnDisk?.file ?? entry.fileName;
+  if (finalNewFile !== oldFileName) {
+    try {
+      const oldPath = resolveContainedPath(modsDir, oldFileName);
+      if (fs.existsSync(oldPath)) {
+        backupFiles(cfg, [oldPath]);
+        fs.rmSync(oldPath);
+        removedOld = oldFileName;
+      }
+    } catch {
+      /* path containment guard */
+    }
+  }
+  // Remove any stale .pw.toml index (e.g. from resolve_blocked_mods or GUI)
+  // that still references the previous filename.
+  removeIndexEntriesForFile(modsDir, baseOld, primary.indexFile);
+
+  audit(cfg, "update_mod_cf", instanceId, { slug: entry.slug, from: entry.fileId, to: picked.id, removedOld });
+  return { slug: entry.slug, previousFile: oldFileName, updated: true, newFile: finalNewFile, removedOld, ...result };
 }

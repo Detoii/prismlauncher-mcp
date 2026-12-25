@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import AdmZip from "adm-zip";
-import { instanceDir, mcpHome, type PrismConfig } from "./config.js";
+import { gameDir, instanceDir, mcpHome, type PrismConfig } from "./config.js";
+import { assertSafeName, resolveContainedPath, walkFiles } from "./fs-utils.js";
 import { audit, backupFiles, requireConfirm, requireWritable } from "./safety.js";
 
 // Translation support tools (user decision 2026-10-31): these are part of
@@ -23,11 +24,12 @@ export function langWorkRoot(cfg: PrismConfig): string {
 }
 
 function slugify(name: string): string {
-  return name
+  const s = name
     .replace(/\.jar$/i, "")
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, "-")
     .replace(/^-+|-+$/g, "");
+  return s && s !== "." && s !== ".." ? s : "mod";
 }
 
 export function parseLangJson(text: string): Record<string, string> {
@@ -68,7 +70,8 @@ export function extractLang(
   if (args.jarPath) {
     jar = args.jarPath;
   } else if (args.instanceId && args.modFile) {
-    jar = path.join(instanceDir(cfg.dataDir, args.instanceId), "minecraft", "mods", args.modFile);
+    assertSafeName(args.modFile, "mod file name");
+    jar = path.join(gameDir(cfg.dataDir, args.instanceId), "mods", args.modFile);
   } else {
     throw new Error("extract_lang needs either jarPath or instanceId + modFile");
   }
@@ -83,7 +86,8 @@ export function extractLang(
   const zip = new AdmZip(jar);
   const files: ExtractedFile[] = [];
   for (const entry of zip.getEntries()) {
-    const m = LANG_ENTRY.exec(entry.entryName);
+    const entryName = entry.entryName.replace(/\\/g, "/");
+    const m = LANG_ENTRY.exec(entryName);
     if (!m || entry.isDirectory) continue;
     const [, domain, locale, ext] = m;
     const text = entry.getData().toString("utf8");
@@ -96,11 +100,11 @@ export function extractLang(
     } catch {
       keys = -1; // unparsable file; still extracted for manual inspection
     }
-    const dest = path.join(sourceDir, ...entry.entryName.split("/"));
+    const dest = resolveContainedPath(sourceDir, entryName);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.writeFileSync(dest, text, "utf8");
     files.push({
-      entry: entry.entryName,
+      entry: entryName,
       domain,
       locale,
       format: ext as "json" | "lang",
@@ -126,7 +130,7 @@ export function extractLang(
 
 export function placeholdersOf(value: string): string[] {
   const found: string[] = [];
-  const re = /%(\d+\$)?[a-zA-Z%]|§.|{\d+}/g;
+  const re = /%(?:\d+\$)?[-+# 0,(]*(?:\d+)?(?:\.\d+)?[a-zA-Z%]|§.|{\d+}/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(value)) !== null) found.push(m[0]);
   return found.sort();
@@ -147,17 +151,17 @@ export function compareLang(
   const placeholderMismatch: LangDiff["placeholderMismatch"] = [];
   const identicalValues: string[] = [];
   for (const [key, srcVal] of Object.entries(source)) {
-    const tr = translated[key];
-    if (tr === undefined) {
+    if (!Object.hasOwn(translated, key)) {
       missing.push(key);
       continue;
     }
+    const tr = translated[key];
     const a = placeholdersOf(srcVal);
     const b = placeholdersOf(tr);
-    if (a.join("") !== b.join("")) placeholderMismatch.push({ key, source: a, translated: b });
+    if (a.join("\0") !== b.join("\0")) placeholderMismatch.push({ key, source: a, translated: b });
     if (tr === srcVal && srcVal.length > 0) identicalValues.push(key);
   }
-  const extra = Object.keys(translated).filter((k) => !(k in source));
+  const extra = Object.keys(translated).filter((k) => !Object.hasOwn(source, k));
   return { missing, extra, placeholderMismatch, identicalValues };
 }
 
@@ -170,50 +174,47 @@ export function checkLangConsistency(
   cfg: PrismConfig,
   args: { slug: string; sourceLocale?: string; targetLocale?: string },
 ) {
-  const sourceLocale = args.sourceLocale ?? "en_us";
-  const targetLocale = args.targetLocale ?? "ja_jp";
+  assertSafeName(args.slug, "slug");
+  const sourceLocale = assertSafeName(args.sourceLocale ?? "en_us", "sourceLocale");
+  const targetLocale = assertSafeName(args.targetLocale ?? "ja_jp", "targetLocale");
   const workDir = path.join(langWorkRoot(cfg), args.slug);
   const sourceRoot = path.join(workDir, "source");
   if (!fs.existsSync(sourceRoot)) throw new Error(`no extracted source for slug: ${args.slug}`);
 
   const reports: unknown[] = [];
   const totals = { files: 0, sourceKeys: 0, missing: 0, extra: 0, placeholderMismatch: 0, identical: 0 };
-  const walk = (dir: string) => {
-    for (const name of fs.readdirSync(dir)) {
-      const p = path.join(dir, name);
-      if (fs.statSync(p).isDirectory()) walk(p);
-      else if (name === `${sourceLocale}.json` || name === `${sourceLocale}.lang`) {
-        const rel = path.relative(sourceRoot, p);
-        const targetRel = rel.replace(`${sourceLocale}.`, `${targetLocale}.`);
-        const targetPath = path.join(workDir, "translated", targetRel);
-        const source = loadLangFile(p);
-        totals.files += 1;
-        totals.sourceKeys += Object.keys(source).length;
-        if (!fs.existsSync(targetPath)) {
-          reports.push({ file: rel, status: "no_translation_file", sourceKeys: Object.keys(source).length });
-          totals.missing += Object.keys(source).length;
-          continue;
-        }
-        const diff = compareLang(source, loadLangFile(targetPath));
-        totals.missing += diff.missing.length;
-        totals.extra += diff.extra.length;
-        totals.placeholderMismatch += diff.placeholderMismatch.length;
-        totals.identical += diff.identicalValues.length;
-        reports.push({
-          file: rel,
-          translatedFile: targetRel,
-          sourceKeys: Object.keys(source).length,
-          missing: diff.missing.length,
-          missingSample: diff.missing.slice(0, 10),
-          extra: diff.extra,
-          placeholderMismatch: diff.placeholderMismatch,
-          identicalValues: diff.identicalValues.length,
-          identicalSample: diff.identicalValues.slice(0, 10),
-        });
-      }
+  walkFiles(sourceRoot, (p, relPosix) => {
+    const name = path.basename(p);
+    if (name !== `${sourceLocale}.json` && name !== `${sourceLocale}.lang`) return;
+    const ext = path.extname(name);
+    const dirPosix = path.posix.dirname(relPosix);
+    const targetRel = dirPosix === "." ? `${targetLocale}${ext}` : `${dirPosix}/${targetLocale}${ext}`;
+    const targetPath = path.join(workDir, "translated", ...targetRel.split("/"));
+    const source = loadLangFile(p);
+    totals.files += 1;
+    totals.sourceKeys += Object.keys(source).length;
+    if (!fs.existsSync(targetPath)) {
+      reports.push({ file: relPosix, status: "no_translation_file", sourceKeys: Object.keys(source).length });
+      totals.missing += Object.keys(source).length;
+      return;
     }
-  };
-  walk(sourceRoot);
+    const diff = compareLang(source, loadLangFile(targetPath));
+    totals.missing += diff.missing.length;
+    totals.extra += diff.extra.length;
+    totals.placeholderMismatch += diff.placeholderMismatch.length;
+    totals.identical += diff.identicalValues.length;
+    reports.push({
+      file: relPosix,
+      translatedFile: targetRel,
+      sourceKeys: Object.keys(source).length,
+      missing: diff.missing.length,
+      missingSample: diff.missing.slice(0, 10),
+      extra: diff.extra,
+      placeholderMismatch: diff.placeholderMismatch,
+      identicalValues: diff.identicalValues.length,
+      identicalSample: diff.identicalValues.slice(0, 10),
+    });
+  });
   return { slug: args.slug, sourceLocale, targetLocale, totals, reports };
 }
 
@@ -224,25 +225,24 @@ export function buildLangPack(
   args: { slug: string; instanceId: string; packName?: string; description?: string; confirm?: boolean },
 ) {
   requireWritable(cfg);
+  assertSafeName(args.slug, "slug");
+  if (!fs.existsSync(instanceDir(cfg.dataDir, args.instanceId))) {
+    throw new Error(`instance not found: ${args.instanceId}`);
+  }
   const workDir = path.join(langWorkRoot(cfg), args.slug);
   const translatedRoot = path.join(workDir, "translated");
   if (!fs.existsSync(translatedRoot)) throw new Error(`no translated/ dir for slug: ${args.slug}`);
 
   const entries: { rel: string; full: string }[] = [];
-  const walk = (dir: string) => {
-    for (const name of fs.readdirSync(dir)) {
-      const p = path.join(dir, name);
-      if (fs.statSync(p).isDirectory()) walk(p);
-      else entries.push({ rel: path.relative(translatedRoot, p).split(path.sep).join("/"), full: p });
-    }
-  };
-  walk(translatedRoot);
+  walkFiles(translatedRoot, (full, rel) => {
+    entries.push({ rel, full });
+  });
   const langEntries = entries.filter((e) => LANG_ENTRY.test(e.rel));
   if (langEntries.length === 0) {
     throw new Error("translated/ contains no assets/<modid>/lang/* files; nothing to pack");
   }
 
-  const packName = args.packName ?? `${args.slug}-lang-ja`;
+  const packName = assertSafeName(args.packName ?? `${args.slug}-lang-ja`, "packName");
   const zip = new AdmZip();
   zip.addFile(
     "pack.mcmeta",
@@ -257,7 +257,7 @@ export function buildLangPack(
   );
   for (const e of langEntries) zip.addFile(e.rel, fs.readFileSync(e.full));
 
-  const rpDir = path.join(instanceDir(cfg.dataDir, args.instanceId), "minecraft", "resourcepacks");
+  const rpDir = path.join(gameDir(cfg.dataDir, args.instanceId), "resourcepacks");
   fs.mkdirSync(rpDir, { recursive: true });
   const dest = path.join(rpDir, `${packName}.zip`);
   let backupDir: string | undefined;

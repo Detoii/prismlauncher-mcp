@@ -4,14 +4,14 @@
 
 This document is written for AI agents that will call this MCP server. It
 states the operating contract precisely: how to connect, which rules to
-follow, and what every tool does. The schemas below were generated from the
-running server (v0.8.0, 54 tools).
+follow, and what every tool does. The schemas below match the running server
+(v0.9.1, 56 tools).
 
 ## What this server is
 
-- A stdio MCP server that operates one Prism Launcher data directory at the
-  file level (instances, mods, worlds, options, servers.dat) and delegates
-  launching to Prism itself.
+- A stdio MCP server that operates one Prism Launcher or Freesm Launcher data
+  directory on Linux, macOS, or Windows at the file level (instances, mods,
+  worlds, options, servers.dat) and delegates launching to the launcher itself.
 - It does not manage accounts and never touches anything outside its data
   directory.
 - **Bridge preference (v0.6.0+):** when a bridge-enabled Prism (a Prism build
@@ -34,9 +34,12 @@ running server (v0.8.0, 54 tools).
 - Command: `node dist/index.js --data-dir <dataDir>` (or the published
   package binary `prismlauncher-mcp`). One process serves exactly one data
   directory.
-- Environment: `PRISM_DATA_DIR` (data dir fallback), `PRISM_EXE` (path to
-  prismlauncher.exe when not in the default location), `PRISM_MCP_READ_ONLY=1`
-  (disable all mutations), `PRISM_NAS_BOOTSTRAP=1` (optional NAS mount hook).
+- Environment: `PRISM_DATA_DIR` (data dir fallback), `PRISM_EXE` (path to the
+  launcher executable — `prismlauncher`, `freesmlauncher`, `.AppImage`, `.app`
+  binary, or `.exe` — when not in a default location or on `PATH`),
+  `PRISM_MCP_READ_ONLY=1` (disable all mutations), `PRISM_BRIDGE=0` (disable
+  optional bridge routing), `PRISM_NAS_BOOTSTRAP=1` (optional Windows NAS mount
+  hook).
 - Tool results are JSON text content. `get_screenshot` returns image
   content. A tool failure comes back with `isError: true` and a plain-text
   reason - read it before retrying.
@@ -47,9 +50,9 @@ running server (v0.8.0, 54 tools).
    ids are directory names and may contain spaces and non-ASCII characters.
 2. Read before you write: `get_instance` / `list_mods` first, so installs
    and updates target the state that actually exists.
-3. Destructive tools (`delete_instance`, `stop_instance`, `remove_server`,
-   pack overwrite in `build_lang_pack`) refuse to run without
-   `confirm: true`. Get the user's agreement before passing it.
+3. Destructive tools (`delete_instance`, `stop_instance`, `remove_mod`,
+   `dedupe_mod`, `remove_server`, pack overwrite in `build_lang_pack`) refuse
+   to run without `confirm: true`. Get the user's agreement before passing it.
 4. Mod auto-pick (both sources) selects the newest **release** matching the
    instance's Minecraft version and loader; beta/alpha is used only when no
    release matches. Pin an exact build with a version id (Modrinth) or file
@@ -107,11 +110,11 @@ running server (v0.8.0, 54 tools).
   Parameters: `id` (string, required), `confirm` (boolean)
 - **list_instance_settings** — Read the common per-instance settings in one call (Java path/args, memory, window, console, join-on-launch, with their Override gates). When a bridge-enabled Prism is running, values are the effective ones the app resolves; otherwise they are read from instance.cfg (absent keys report null).
   Parameters: `id` (string, required)
-- **list_javas** — List the Java installations Prism detects on this machine, with probed versions. Requires a running bridge-enabled Prism.
+- **list_javas** — List the Java installations detected on this machine, with probed versions. Uses a running bridge when available; otherwise scans local JVM directories and launcher-managed Javas.
   Parameters: no parameters
-- **diagnose_instance** — Launch-readiness check for an instance: resolves the effective Java (configured path and its probed version), the Java major the instance's Minecraft version requires, and the effective memory settings, then reports concrete issues and warnings. Java probing uses a running bridge-enabled Prism; without one, version checks are skipped and the report says so.
+- **diagnose_instance** — Launch-readiness check for an instance: resolves the effective Java (configured path and its probed version), the Java major the instance's Minecraft version requires, and the effective memory settings, then reports concrete issues and warnings. Uses a running bridge when available, falling back to launcher config files and local Java probing.
   Parameters: `id` (string, required)
-- **export_instance** — Export an instance as a Modrinth .mrpack (default) or a plain zip, into the data dir's prismlauncher-mcp/exports folder unless output is given. The mrpack format requires a running bridge-enabled Prism (the app resolves mod files against Modrinth); the zip format falls back to a file-level archive when no bridge is up. Logs, crash reports and backups are excluded either way.
+- **export_instance** — Export an instance as a Modrinth .mrpack (default) or a plain zip, into the data dir's prismlauncher-mcp/exports folder unless output is given. Uses a running bridge when available; otherwise falls back to file-level export for both `.mrpack` and `.zip`. Logs, crash reports and backups are excluded either way.
   Parameters: `id` (string, required), `format` (mrpack|zip), `name` (string), `version` (string), `output` (string)
 - **get_instance_setting** — Read one key from an instance's settings. When a bridge-enabled Prism is running, reports the effective value the app resolves (instance override when its gate is on, otherwise the global value); otherwise reads instance.cfg [General] directly and reports null when the key is absent there.
   Parameters: `id` (string, required), `key` (string, required)
@@ -124,9 +127,9 @@ running server (v0.8.0, 54 tools).
 
 ### Settings
 
-- **get_settings** — Read global Prism settings (prismlauncher.cfg), one section at a time.
+- **get_settings** — Read global launcher settings (freesmlauncher.cfg / prismlauncher.cfg), one section at a time.
   Parameters: `section` (string)
-- **set_setting** — Set one global Prism setting in prismlauncher.cfg. Backed up and audit-logged; reports requiresPrismRestart when Prism is currently running.
+- **set_setting** — Set one global launcher setting in freesmlauncher.cfg / prismlauncher.cfg. Backed up and audit-logged; reports requiresPrismRestart when the launcher is currently running.
   Parameters: `key` (string, required), `value` (string, required), `section` (string)
 
 ### Mods - Modrinth
@@ -148,9 +151,11 @@ running server (v0.8.0, 54 tools).
 - **update_mod** — Update one mod jar to the latest Modrinth version matching the instance (the old jar is backed up before removal). Fails clearly when the file is unknown to Modrinth.
   Parameters: `instance` (string, required), `file` (string, required)
 - **update_all_mods** — Update every mod in an instance that has a newer matching release, across Modrinth-managed and CurseForge-managed mods. Reports what was updated, how many were already current, and what failed. Prerelease-only updates are never applied silently (the same rule as check_mod_updates), and distribution-blocked CurseForge files are reported instead of attempted.
-- **cross_check_mods** — Cross-source inventory: joins the Modrinth view (jars by sha1) with the CurseForge view (packwiz .index) by project slug. Reports bothInstalled (two different files = true duplicates), dualTracked (one file both sources recognize), availableOnBoth (installed from one source, also published on the other), single-source lists, and unknownJars. Jars with no index entry are also identified as CurseForge files by MurmurHash2 fingerprint (the modpack-bundled case; entries carry identifiedBy: "fingerprint"). Side effect: merges slug ↔ project-id pairs into `<dataDir>/prismlauncher-mcp/crossrefs.json`, which the bridge fork's mod search reads to mark cross-source installs as installed.
-- **dedupe_mod** — For a slug reported as bothInstalled by cross_check_mods, removes the copy from the source NOT named by `keep` (jar + packwiz index entry; the jar is backed up first). Destructive: requires confirm: true. Refuses dualTracked slugs (only one file exists).
   Parameters: `instance` (string, required)
+- **cross_check_mods** — Cross-source inventory: joins the Modrinth view (jars by sha1) with the CurseForge view (packwiz .index) by project slug. Reports bothInstalled (two different files = true duplicates), dualTracked (one file both sources recognize), availableOnBoth (installed from one source, also published on the other), single-source lists, and unknownJars. Jars with no index entry are also identified as CurseForge files by MurmurHash2 fingerprint (the modpack-bundled case; entries carry identifiedBy: "fingerprint"). Side effect: merges slug ↔ project-id pairs into `<dataDir>/prismlauncher-mcp/crossrefs.json`, which the bridge fork's mod search reads to mark cross-source installs as installed.
+  Parameters: `instance` (string, required)
+- **dedupe_mod** — For a slug reported as bothInstalled by cross_check_mods, removes the copy from the source NOT named by `keep` (jar + packwiz index entry; the jar is backed up first). Destructive: requires confirm: true. Refuses dualTracked slugs (only one file exists).
+  Parameters: `instance` (string, required), `slug` (string, required), `keep` (modrinth|curseforge, required), `confirm` (boolean)
 
 ### Mods - CurseForge
 
@@ -183,10 +188,10 @@ running server (v0.8.0, 54 tools).
 - **list_worlds** — List single-player worlds (saves/) with level.dat info: name, version, game mode, seed, last played.
   Parameters: `instance` (string, required)
 - **get_world** — Get one world's level.dat info by folder name.
+  Parameters: `instance` (string, required), `world` (string, required)
 - **copy_world** — Copy a world folder inside an instance under a new name (the copy's session.lock is dropped).
   Parameters: `instance` (string, required), `world` (string, required), `newName` (string, required)
 - **backup_world** — Zip a world folder into the server's backups/worlds directory (under the data dir's prismlauncher-mcp folder) and return the backup path.
-  Parameters: `instance` (string, required), `world` (string, required)
   Parameters: `instance` (string, required), `world` (string, required)
 - **get_options** — Read the instance's minecraft/options.txt as key:value pairs.
   Parameters: `instance` (string, required)
@@ -208,13 +213,13 @@ running server (v0.8.0, 54 tools).
   Parameters: none
 - **launch_instance** — Launch an instance through Prism (--launch). Prism/game start asynchronously.
   Parameters: `id` (string, required), `world` (string), `server` (string), `profile` (string), `offline` (string)
-- **get_instance_status** — Running state (javaw command-line match), log presence and last log lines.
+- **get_instance_status** — Running state (java/javaw command-line match), log presence and last log lines.
   Parameters: `id` (string, required)
 - **tail_log** — Return the last lines of the instance's minecraft/logs/latest.log.
   Parameters: `id` (string, required), `lines` (number)
 - **wait_for_event** — Wait until a regex matches a new line in latest.log (e.g. 'Setting user|Backend library|Stopping!'), or timeout.
   Parameters: `id` (string, required), `pattern` (string, required), `timeoutMs` (number)
-- **stop_instance** — Kill the javaw process whose command line matches this instance exactly. Destructive: requires confirm: true.
+- **stop_instance** — Stop the Java process whose command line matches this instance exactly. Destructive: requires confirm: true.
   Parameters: `id` (string, required), `confirm` (boolean)
 - **list_screenshots** — List screenshots in the instance's minecraft/screenshots folder.
   Parameters: `id` (string, required)

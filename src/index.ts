@@ -4,7 +4,9 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { loadConfig, migrateStateDir } from "./config.js";
 import { bridgeStatus, tryBridge } from "./bridge.js";
+import { clampInt } from "./fs-utils.js";
 import { bootstrapNas } from "./nas.js";
+import { requireWritable } from "./safety.js";
 import {
   cloneInstance,
   createInstance,
@@ -20,7 +22,8 @@ import { getSetting, getSettings, setSetting } from "./settings.js";
 import { checkModUpdates, listModVersions, removeMod, setModEnabled, updateMod } from "./modrinth.js";
 import { getOptions, getWorld, listWorlds, setOption, copyWorld, backupWorld } from "./worlds.js";
 import { crossCheckMods, dedupeMod } from "./crosscheck.js";
-import { importModpack, downloadMrpack } from "./modpack.js";
+import { downloadMrpack, exportModpack, importModpack } from "./modpack.js";
+import { detectJavas, javaMajor, pathsMatch, probeJava, requiredJavaMajor } from "./java.js";
 import { buildLangPack, checkLangConsistency, extractLang } from "./lang.js";
 import { addServer, listServers, removeServer } from "./servers.js";
 import { checkModUpdatesCf, importModpackCf, installModCf, listModFilesCf, loadBlocked, resolveBlockedMods, searchModsCf, updateModCf } from "./curseforge.js";
@@ -37,7 +40,7 @@ import {
 } from "./game.js";
 
 const cfg = loadConfig(process.argv.slice(2));
-migrateStateDir(cfg.dataDir);
+if (!cfg.readOnly) migrateStateDir(cfg.dataDir);
 
 const server = new McpServer({ name: "prismlauncher-mcp", version: "0.9.1" });
 
@@ -50,6 +53,28 @@ function text(value: unknown) {
       },
     ],
   };
+}
+
+async function pollBridgeTask(
+  taskId: string,
+  timeoutMs: number,
+  intervalMs: number,
+  label: string,
+): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  let state = "working";
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, intervalMs));
+    const tasks = await tryBridge<{ id: string; state: string; failReason?: string }[]>(cfg, "task.list", {});
+    const mine = tasks?.find((t) => t.id === taskId);
+    if (!mine) break;
+    state = mine.state;
+    if (state === "succeeded") return state;
+    if (state === "failed" || state === "aborted") {
+      throw new Error(`bridge ${label} ${state}: ${mine.failReason ?? "unknown"}`);
+    }
+  }
+  return state;
 }
 
 // ---- instances ----
@@ -76,9 +101,10 @@ server.registerTool(
     inputSchema: { kind: z.string(), limit: z.number().optional() },
   },
   async ({ kind, limit }) => {
-    const uid = kind === "minecraft" ? "net.minecraft" : (LOADER_UIDS[kind] ?? kind);
+    const k = kind.toLowerCase();
+    const uid = k === "minecraft" ? "net.minecraft" : (LOADER_UIDS[k] ?? kind);
     const versions = await listVersions(uid);
-    return text(versions.slice(0, limit ?? 50));
+    return text(versions.slice(0, clampInt(limit, 50, 1)));
   },
 );
 
@@ -101,36 +127,25 @@ server.registerTool(
     // real creation task resolves metadata properly. The bridge requires an
     // explicit loaderVersion, so unresolved cases keep the file-level path.
     const aliasLoaders = ["forge", "neoforge", "fabric", "quilt"];
+    const loaderNorm = args.loader?.toLowerCase();
     const routable =
-      (!args.loader || aliasLoaders.includes(args.loader)) && (!args.loader || !!args.loaderVersion);
+      (!loaderNorm || aliasLoaders.includes(loaderNorm)) && (!loaderNorm || !!args.loaderVersion);
     if (routable && !cfg.readOnly) {
       const created = await tryBridge<{ taskId: string }>(cfg, "instance.create", {
         name: args.name,
         version: args.mcVersion,
-        loader: args.loader,
+        loader: loaderNorm,
         loaderVersion: args.loaderVersion,
         icon: args.iconKey,
         group: args.group,
       });
       if (created?.taskId) {
-        // Creation runs as a bridge task; poll until it settles.
-        const deadline = Date.now() + 180000;
-        let state = "working";
-        while (Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 1500));
-          const tasks = await tryBridge<{ id: string; state: string; failReason?: string }[]>(cfg, "task.list", {});
-          const mine = tasks?.find((t) => t.id === created.taskId);
-          if (!mine) break;
-          state = mine.state;
-          if (state === "succeeded") {
-            try {
-              return text({ ...getInstance(cfg, args.name), viaBridge: true, taskId: created.taskId });
-            } catch {
-              return text({ created: args.name, viaBridge: true, taskId: created.taskId, state });
-            }
-          }
-          if (state === "failed" || state === "aborted") {
-            throw new Error(`bridge instance creation ${state}: ${mine.failReason ?? "unknown"}`);
+        const state = await pollBridgeTask(created.taskId, 180000, 1500, "instance creation");
+        if (state === "succeeded") {
+          try {
+            return text({ ...getInstance(cfg, args.name), viaBridge: true, taskId: created.taskId });
+          } catch {
+            return text({ created: args.name, viaBridge: true, taskId: created.taskId, state });
           }
         }
         return text({ created: args.name, viaBridge: true, taskId: created.taskId, state, note: "creation still running in Prism; check list_instances shortly" });
@@ -252,7 +267,8 @@ server.registerTool(
       }
       return text({ id, viaBridge: true, settings });
     }
-    for (const key of INSTANCE_SETTING_KEYS) settings[key] = getInstanceSetting(cfg, id, key).value;
+    const inst = getInstance(cfg, id);
+    for (const key of INSTANCE_SETTING_KEYS) settings[key] = inst.settings[key] ?? null;
     return text({ id, viaBridge: false, settings });
   },
 );
@@ -261,7 +277,7 @@ server.registerTool(
   "list_javas",
   {
     description:
-      "List the Java installations Prism detects on this machine, with probed versions. Requires a running bridge-enabled Prism.",
+      "List the Java installations detected on this machine, with probed versions. Uses a running bridge when available; otherwise scans local JVM paths and launcher-managed Javas.",
     inputSchema: {},
   },
   async () => {
@@ -269,34 +285,16 @@ server.registerTool(
     // busy app (e.g. rescanning a large instance list) can queue it behind
     // slow work; give it far more than the default 30 s bridge timeout.
     const javas = await tryBridge(cfg, "java.list", {}, 180000);
-    if (!javas) throw new Error("no bridge-enabled Prism is running for this data dir; Java detection needs the bridge");
-    return text(javas);
+    if (javas) return text(javas);
+    return text(await detectJavas(cfg));
   },
 );
-
-// Minecraft's Java requirements: 1.20.5+ needs 21, 1.18-1.20.4 needs 17,
-// 1.17 needs 16, everything older runs on 8.
-function requiredJavaMajor(mcVersion: string): number {
-  const [maj = 1, min = 0, patch = 0] = mcVersion.split(".").map(Number);
-  if (maj > 1) return 21;
-  if (min > 20 || (min === 20 && patch >= 5)) return 21;
-  if (min >= 18) return 17;
-  if (min === 17) return 16;
-  return 8;
-}
-
-function javaMajor(version: string | null | undefined): number | null {
-  if (!version) return null;
-  const p = version.split(".").map(Number);
-  if (p[0] === 1) return p[1] ?? null;
-  return p[0] ?? null;
-}
 
 server.registerTool(
   "diagnose_instance",
   {
     description:
-      "Launch-readiness check for an instance: resolves the effective Java (configured path and its probed version), the Java major the instance's Minecraft version requires, and the effective memory settings, then reports concrete issues and warnings. Java probing uses a running bridge-enabled Prism; without one, version checks are skipped and the report says so.",
+      "Launch-readiness check for an instance: resolves the effective Java (configured path and its probed version), the Java major the instance's Minecraft version requires, and the effective memory settings, then reports concrete issues and warnings. Uses a running bridge when available, falling back to launcher config files and local Java probing.",
     inputSchema: { id: z.string() },
   },
   async ({ id }) => {
@@ -312,27 +310,49 @@ server.registerTool(
         viaBridge = true;
         eff[k] = via.value;
       } else {
-        eff[k] = getInstanceSetting(cfg, id, k).value;
+        eff[k] = inst.settings[k] ?? null;
       }
     }
-    const javas = (await tryBridge<Array<{ path: string; version: string | null }>>(cfg, "java.list", {}, 180000)) ?? null;
+    if (!viaBridge) {
+      // Mirror Prism/Freesm's override gates by falling back to global settings
+      // when the instance has not enabled its per-section override.
+      const global = getSettings(cfg, "General");
+      const enabled = (v: unknown) => v === true || v === "true";
+      if (!enabled(eff.OverrideJavaLocation)) {
+        eff.JavaPath = global.JavaPath ?? null;
+        eff.AutomaticJava = global.AutomaticJava ?? null;
+      }
+      if (!enabled(eff.OverrideJavaArgs)) {
+        eff.JvmArgs = global.JvmArgs ?? null;
+      }
+      if (!enabled(eff.OverrideMemory)) {
+        eff.MinMemAlloc = global.MinMemAlloc ?? null;
+        eff.MaxMemAlloc = global.MaxMemAlloc ?? null;
+      }
+    }
+    const javas =
+      (await tryBridge<Array<{ path: string; version: string | null }>>(cfg, "java.list", {}, 180000)) ??
+      (await detectJavas(cfg));
     const required = inst.mcVersion ? requiredJavaMajor(inst.mcVersion) : null;
     const javaPath = String(eff.JavaPath ?? "");
     let javaVersion: string | null = null;
-    if (javas) {
-      if (javaPath) {
-        const norm = (s: string) => s.replace(/\\/g, "/").toLowerCase();
-        const hit = javas.find((j) => norm(j.path) === norm(javaPath));
-        if (hit) javaVersion = hit.version;
-        else warnings.push(`configured JavaPath is not among the detected installations: ${javaPath}`);
+    if (javaPath) {
+      const hit = javas.find((j) => pathsMatch(j.path, javaPath));
+      if (hit) {
+        javaVersion = hit.version;
+      } else {
+        const direct = await probeJava(javaPath);
+        if (direct.version) {
+          javaVersion = direct.version;
+        } else {
+          warnings.push(`configured JavaPath is not among the detected installations: ${javaPath}`);
+        }
       }
-    } else {
-      warnings.push("no bridge-enabled Prism is running, so Java versions could not be probed");
     }
     const major = javaMajor(javaVersion);
     if (javaPath && major !== null && required !== null && major < required)
       issues.push(`Java ${javaVersion} is too old: Minecraft ${inst.mcVersion} needs Java ${required}+`);
-    if (javaPath && major === null && javas) warnings.push(`could not determine the version of the configured Java: ${javaPath}`);
+    if (javaPath && major === null) warnings.push(`could not determine the version of the configured Java: ${javaPath}`);
     const maxMem = Number(eff.MaxMemAlloc ?? 0);
     if (maxMem > 0 && maxMem < 1024) warnings.push(`MaxMemAlloc is ${maxMem} MB; most modded packs need at least 2048 MB`);
     return text({
@@ -353,11 +373,11 @@ server.registerTool(
   },
 );
 
-// ---- global settings (prismlauncher.cfg) ----
+// ---- global settings (freesmlauncher.cfg / prismlauncher.cfg) ----
 server.registerTool(
   "get_settings",
   {
-    description: "Read global Prism settings (prismlauncher.cfg), one section at a time.",
+    description: "Read global launcher settings (freesmlauncher.cfg / prismlauncher.cfg), one section at a time.",
     inputSchema: { section: z.string().optional() },
   },
   async ({ section }) => text(getSettings(cfg, section ?? "General")),
@@ -367,7 +387,7 @@ server.registerTool(
   "set_setting",
   {
     description:
-      "Set one global Prism setting in prismlauncher.cfg. Backed up and audit-logged; reports requiresPrismRestart when Prism is currently running.",
+      "Set one global launcher setting in freesmlauncher.cfg / prismlauncher.cfg. Backed up and audit-logged; reports requiresPrismRestart when the launcher is currently running.",
     inputSchema: { key: z.string(), value: z.string(), section: z.string().optional() },
   },
   async ({ key, value, section }) => {
@@ -376,10 +396,11 @@ server.registerTool(
     // Prism's settings object only stores registered keys, so verify the
     // write landed; unregistered keys fall back to the file-level write.
     if ((section ?? "General") === "General" && !cfg.readOnly) {
-      const via = await tryBridge<{ key: string; value: unknown }>(cfg, "settings.set", { key, value });
+      const coerced = coerceSettingValue(value);
+      const via = await tryBridge<{ key: string; value: unknown }>(cfg, "settings.set", { key, value: coerced });
       if (via) {
         const check = await tryBridge<{ key: string; value: unknown }>(cfg, "settings.get", { key });
-        if (check && String(check.value ?? "") === value) {
+        if (check && String(check.value ?? "") === String(coerced)) {
           return text({ key, value: check.value, section: "General", viaBridge: true, requiresPrismRestart: false });
         }
         console.error(`[prismlauncher-mcp] bridge settings.set did not stick for ${key} (unregistered key?), falling back to file write`);
@@ -502,8 +523,10 @@ server.registerTool(
     inputSchema: { instance: z.string() },
   },
   async ({ instance }) => {
+    requireWritable(cfg);
     const updated: unknown[] = [];
     const failed: unknown[] = [];
+    const updatedFiles = new Set<string>();
     let upToDate = 0;
     const report = (await checkModUpdates(cfg, instance)) as Array<Record<string, unknown>>;
     for (const entry of report) {
@@ -513,7 +536,9 @@ server.registerTool(
         continue;
       }
       try {
-        updated.push(await updateMod(cfg, instance, String(entry.file)));
+        const res = await updateMod(cfg, instance, String(entry.file));
+        updated.push(res);
+        updatedFiles.add(String(entry.file).replace(/\.disabled$/, ""));
       } catch (e) {
         failed.push({ file: entry.file, error: e instanceof Error ? e.message : String(e) });
       }
@@ -525,6 +550,8 @@ server.registerTool(
       };
       upToDate += cf.upToDate;
       for (const u of cf.updates) {
+        // Avoid double-updating a dual-tracked file already updated via Modrinth above.
+        if (u.currentFile && updatedFiles.has(String(u.currentFile).replace(/\.disabled$/, ""))) continue;
         if (u.problem) {
           failed.push({ slug: u.slug, error: String(u.problem) });
           continue;
@@ -624,27 +651,16 @@ server.registerTool(
     if (!cfg.readOnly) {
       const created = await tryBridge<{ taskId: string }>(cfg, "pack.create", { projectId: project, versionId, name });
       if (created?.taskId) {
-        const deadline = Date.now() + 600000;
-        let state = "working";
-        while (Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 2000));
-          const tasks = await tryBridge<{ id: string; state: string; failReason?: string }[]>(cfg, "task.list", {});
-          const mine = tasks?.find((t) => t.id === created.taskId);
-          if (!mine) break;
-          state = mine.state;
-          if (state === "succeeded") {
-            if (name) {
-              try {
-                return text({ ...getInstance(cfg, name), viaBridge: true, taskId: created.taskId });
-              } catch {
-                /* fall through to the generic report */
-              }
+        const state = await pollBridgeTask(created.taskId, 600000, 2000, "pack install");
+        if (state === "succeeded") {
+          if (name) {
+            try {
+              return text({ ...getInstance(cfg, name), viaBridge: true, taskId: created.taskId });
+            } catch {
+              /* fall through to the generic report */
             }
-            return text({ installed: project, viaBridge: true, taskId: created.taskId, state });
           }
-          if (state === "failed" || state === "aborted") {
-            throw new Error(`bridge pack install ${state}: ${mine.failReason ?? "unknown"}`);
-          }
+          return text({ installed: project, viaBridge: true, taskId: created.taskId, state });
         }
         return text({ installed: project, viaBridge: true, taskId: created.taskId, state, note: "install still running in Prism; check list_instances shortly" });
       }
@@ -659,7 +675,7 @@ server.registerTool(
   "export_instance",
   {
     description:
-      "Export an instance as a Modrinth .mrpack (default) or a plain zip, into the data dir's prismlauncher-mcp/exports folder unless output is given. The mrpack format requires a running bridge-enabled Prism (the app resolves mod files against Modrinth); the zip format falls back to a file-level archive when no bridge is up. Logs, crash reports and backups are excluded either way.",
+      "Export an instance as a Modrinth .mrpack (default) or a plain zip, into the data dir's prismlauncher-mcp/exports folder unless output is given. Uses a running bridge when available; otherwise falls back to file-level export (reading Modrinth .pw.toml metadata for .mrpack or archiving the instance folder for zip). Logs, crash reports and backups are excluded either way.",
     inputSchema: {
       id: z.string(),
       format: z.enum(["mrpack", "zip"]).optional(),
@@ -679,23 +695,13 @@ server.registerTool(
         output,
       });
       if (started?.taskId) {
-        const deadline = Date.now() + 600000;
-        let state = "working";
-        while (Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 2000));
-          const tasks = await tryBridge<{ id: string; state: string; failReason?: string }[]>(cfg, "task.list", {});
-          const mine = tasks?.find((t) => t.id === started.taskId);
-          if (!mine) break;
-          state = mine.state;
-          if (state === "succeeded") return text({ id, ...started, viaBridge: true, state });
-          if (state === "failed" || state === "aborted")
-            throw new Error(`bridge export ${state}: ${mine.failReason ?? "unknown"}`);
-        }
+        const state = await pollBridgeTask(started.taskId, 600000, 2000, "export");
+        if (state === "succeeded") return text({ id, ...started, viaBridge: true, state });
         return text({ id, ...started, viaBridge: true, state, note: "export still running in Prism; the file appears at the output path when it finishes" });
       }
     }
     if (fmt === "zip") return text(exportInstanceZip(cfg, id, output));
-    throw new Error("mrpack export needs a running bridge-enabled Prism for this data dir");
+    return text(exportModpack(cfg, id, { name, version, output }));
   },
 );
 
@@ -731,14 +737,14 @@ server.registerTool(
       const via = await tryBridge(cfg, "launch", { id, server: opts.server, world: opts.world });
       if (via) return text({ launched: id, viaBridge: true, bridge: via, note: "launched by the running Prism; poll get_instance_status / wait_for_event" });
     }
-    return text(launchInstance(cfg, id, opts));
+    return text(await launchInstance(cfg, id, opts));
   },
 );
 
 server.registerTool(
   "get_instance_status",
   {
-    description: "Running state (javaw command-line match), log presence and last log lines.",
+    description: "Running state (java/javaw command-line match), log presence and last log lines.",
     inputSchema: { id: z.string() },
   },
   async ({ id }) => text(await getInstanceStatus(cfg, id)),
@@ -766,7 +772,7 @@ server.registerTool(
   "stop_instance",
   {
     description:
-      "Kill the javaw process whose command line matches this instance exactly. Destructive: requires confirm: true.",
+      "Stop the Java process whose command line matches this instance exactly. Destructive: requires confirm: true.",
     inputSchema: { id: z.string(), confirm: z.boolean().optional() },
   },
   async ({ id, confirm }) => {
@@ -925,7 +931,7 @@ server.registerTool(
   "check_mod_updates_cf",
   {
     description:
-      "Check CurseForge-installed mods (those with a [update.curseforge] index entry) for a newer release matching the instance. Read-only.",
+      "Check CurseForge mods for a newer release matching the instance: index-managed mods plus unmanaged jars identified by MurmurHash2 fingerprint. Read-only.",
     inputSchema: { instanceId: z.string() },
   },
   async ({ instanceId }) => text(await checkModUpdatesCf(cfg, instanceId)),

@@ -1,15 +1,16 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { instanceDir, type PrismConfig } from "./config.js";
+import { gameDir, instanceDir, instanceGameDir, type PrismConfig } from "./config.js";
+import { assertSafeName, clampInt, sha1, USER_AGENT } from "./fs-utils.js";
+import { parsePackwizToml, removeIndexEntriesForFile } from "./packwiz.js";
 import { audit, backupFiles, requireConfirm, requireWritable } from "./safety.js";
 
 // Modrinth API v2 (no key required). Install writes the jar into the right
 // subfolder and a packwiz-style index file into .index/<slug>.pw.toml so the
-// Prism UI shows provider/version correctly (PLAN.md §1.3).
+// Prism/Freesm UI shows provider/version correctly.
 
 const API = "https://api.modrinth.com/v2";
-const UA = "prismlauncher-mcp/0.1.0 (https://github.com/PrismLauncher)";
+const UA = USER_AGENT;
 
 export type ResourceType = "mod" | "resourcepack" | "shader" | "datapack";
 
@@ -45,7 +46,7 @@ export async function searchMods(
   const q = new URLSearchParams({
     query,
     facets: JSON.stringify(facets),
-    limit: String(opts.limit ?? 10),
+    limit: String(clampInt(opts.limit, 10, 1, 100)),
   });
   const data = await api<{ hits: SearchHit[] }>(`${API}/search?${q}`);
   return data.hits.map((h) => ({
@@ -72,7 +73,7 @@ interface MrVersion {
 }
 
 async function getProject(idOrSlug: string) {
-  return api<{ id: string; slug: string; title: string }>(`${API}/project/${idOrSlug}`);
+  return api<{ id: string; slug: string; title: string }>(`${API}/project/${encodeURIComponent(idOrSlug)}`);
 }
 
 async function listProjectVersions(id: string): Promise<MrVersion[]> {
@@ -88,8 +89,18 @@ function pickVersion(versions: MrVersion[], mcVersion?: string, loader?: string)
   return (stable[0] ?? pool[0])!;
 }
 
-function sha1(buf: Buffer): string {
-  return crypto.createHash("sha1").update(buf).digest("hex");
+export function isMrPickDowngrade(
+  current: { id: string; date_published?: string },
+  picked: { id: string; date_published?: string },
+): boolean {
+  if (picked.id === current.id) return false;
+  if (!picked.date_published || !current.date_published) return false;
+  const pickedMs = Date.parse(picked.date_published);
+  const currentMs = Date.parse(current.date_published);
+  if (Number.isFinite(pickedMs) && Number.isFinite(currentMs)) {
+    return pickedMs <= currentMs;
+  }
+  return picked.date_published <= current.date_published;
 }
 
 function writeIndexFile(indexDir: string, slug: string, filename: string, file: MrVersion["files"][number], projectId: string, versionId: string): void {
@@ -129,11 +140,11 @@ export function readInstalledIds(modsDir: string): Map<string, InstalledId> {
   if (!fs.existsSync(indexDir)) return out;
   for (const name of fs.readdirSync(indexDir)) {
     if (!name.endsWith(".pw.toml")) continue;
-    const text = fs.readFileSync(path.join(indexDir, name), "utf8");
-    const mr = /\[update\.modrinth\][\s\S]*?mod-id\s*=\s*"([^"]+)"/.exec(text);
-    if (mr) out.set(mr[1], { source: "modrinth", indexFile: name });
-    const cf = /\[update\.curseforge\][\s\S]*?project-id\s*=\s*(\d+)/.exec(text);
-    if (cf) out.set(cf[1], { source: "curseforge", indexFile: name });
+    const parsed = parsePackwizToml(fs.readFileSync(path.join(indexDir, name), "utf8"));
+    if (parsed.modrinth?.modId) out.set(parsed.modrinth.modId, { source: "modrinth", indexFile: name });
+    if (parsed.curseforge?.projectId !== undefined) {
+      out.set(String(parsed.curseforge.projectId), { source: "curseforge", indexFile: name });
+    }
   }
   return out;
 }
@@ -159,6 +170,7 @@ export interface InstallResult {
   project: string;
   version: string;
   file: string;
+  indexFile?: string;
   installedDeps: InstallResult[];
   skippedOptionalDeps: string[];
   alreadyPresent?: boolean;
@@ -183,9 +195,10 @@ async function installOne(
     : pickVersion(versions, mcVersion, loader);
   const file = version.files.find((f) => f.primary) ?? version.files[0];
   if (!file) throw new Error(`version ${version.version_number} has no files`);
+  assertSafeName(file.filename, "mod file name");
 
   const targetDirName = TYPE_DIR[type].dir;
-  const targetDir = type === "mod" ? path.join(instDir, "minecraft", targetDirName) : path.join(instDir, "minecraft", targetDirName);
+  const targetDir = path.join(instanceGameDir(instDir), targetDirName);
   fs.mkdirSync(targetDir, { recursive: true });
   const targetPath = path.join(targetDir, file.filename);
 
@@ -202,8 +215,10 @@ async function installOne(
     if (fs.existsSync(targetPath)) backupFiles(cfg, [targetPath]);
     fs.writeFileSync(targetPath, buf);
   }
+  let indexFile: string | undefined;
   if (type === "mod") {
     writeIndexFile(path.join(targetDir, ".index"), project.slug, file.filename, file, project.id, version.id);
+    indexFile = `${project.slug}.pw.toml`;
   }
   ctx?.visited.set(project.id, { versionId: version.id, versionNumber: version.version_number });
 
@@ -211,6 +226,7 @@ async function installOne(
   const skippedOptionalDeps: string[] = [];
   if (depth < 4) {
     for (const dep of version.dependencies) {
+      if (!dep.project_id) continue;
       if (dep.dependency_type === "required") {
         const action = ctx ? classifyDep(ctx.visited.get(dep.project_id)?.versionId, dep.version_id) : "install";
         if (action === "skip") continue;
@@ -249,6 +265,7 @@ async function installOne(
     project: project.title,
     version: version.version_number,
     file: file.filename,
+    ...(indexFile ? { indexFile } : {}),
     installedDeps,
     skippedOptionalDeps,
     ...(alreadyPresent ? { alreadyPresent: true } : {}),
@@ -318,18 +335,19 @@ export async function installMod(
     declaredIncompatibles: new Map(),
     titles: new Map(),
   };
+  const resType = opts.type ?? "mod";
   const result = await installOne(
     cfg,
     instDir,
-    opts.type ?? "mod",
+    resType,
     projectRef,
     inst.mcVersion,
-    inst.loader,
+    resType === "mod" ? inst.loader : undefined,
     opts.versionId,
     0,
     ctx,
   );
-  const modsDir = path.join(instDir, "minecraft", "mods");
+  const modsDir = path.join(instanceGameDir(instDir), "mods");
   const installedIds = readInstalledIds(modsDir);
   const declaredIncompatibles = [...ctx.declaredIncompatibles].map(([id, name]) => ({ id, name }));
   const incompatibleWarnings = declaredIncompatibles.filter((d) => installedIds.has(d.id));
@@ -343,23 +361,21 @@ export async function installMod(
 }
 
 export function listMods(cfg: PrismConfig, instanceId: string) {
-  const modsDir = path.join(instanceDir(cfg.dataDir, instanceId), "minecraft", "mods");
-  if (!fs.existsSync(modsDir)) return [];
+  const dir = modsDir(cfg, instanceId);
+  if (!fs.existsSync(dir)) return [];
   return fs
-    .readdirSync(modsDir)
+    .readdirSync(dir)
     .filter((f) => f.endsWith(".jar") || f.endsWith(".jar.disabled"))
     .sort()
     .map((f) => ({ file: f, enabled: !f.endsWith(".disabled") }));
 }
 
 function modsDir(cfg: PrismConfig, instanceId: string): string {
-  return path.join(instanceDir(cfg.dataDir, instanceId), "minecraft", "mods");
+  return path.join(gameDir(cfg.dataDir, instanceId), "mods");
 }
 
 function resolveModFile(cfg: PrismConfig, instanceId: string, file: string): string {
-  if (file.includes("/") || file.includes("\\") || file.includes("..")) {
-    throw new Error("invalid mod file name");
-  }
+  assertSafeName(file, "mod file name");
   const p = path.join(modsDir(cfg, instanceId), file);
   if (!fs.existsSync(p)) throw new Error(`mod file not found: ${file}`);
   return p;
@@ -371,19 +387,10 @@ export function removeMod(cfg: PrismConfig, instanceId: string, file: string, co
   const p = resolveModFile(cfg, instanceId, file);
   backupFiles(cfg, [p]);
   fs.rmSync(p);
-  // Drop the packwiz index entry too, so Prism does not show a ghost.
+  // Drop any packwiz index entries pointing to this jar so the launcher does not show a ghost.
+  const baseJar = file.replace(/\.disabled$/, "");
   const slug = file.replace(/\.jar(\.disabled)?$/, "");
-  const indexDir = path.join(modsDir(cfg, instanceId), ".index");
-  if (fs.existsSync(indexDir)) {
-    for (const f of fs.readdirSync(indexDir)) {
-      if (f.endsWith(".pw.toml")) {
-        const content = fs.readFileSync(path.join(indexDir, f), "utf8");
-        if (content.includes(`filename = "${file.replace(/\.disabled$/, "")}"`)) {
-          fs.rmSync(path.join(indexDir, f));
-        }
-      }
-    }
-  }
+  removeIndexEntriesForFile(modsDir(cfg, instanceId), baseJar);
   audit(cfg, "remove_mod", instanceId, { file });
   return { removed: file, instance: instanceId, slug };
 }
@@ -447,13 +454,15 @@ export async function checkModUpdates(cfg: PrismConfig, instanceId: string) {
       latest = undefined;
     }
     const newestOverall = matching[0];
+    const isDowngrade = !!latest && isMrPickDowngrade(current, latest);
+    const updateAvailable = !!latest && latest.id !== current.id && !isDowngrade;
     report.push({
       file: jar,
       known: true,
       project: current.project_id,
       currentVersion: current.version_number,
       latestVersion: latest?.version_number,
-      updateAvailable: !!latest && latest.id !== current.id,
+      updateAvailable,
       newerPrerelease:
         newestOverall && latest && newestOverall.id !== latest.id && newestOverall.id !== current.id
           ? newestOverall.version_number
@@ -465,8 +474,8 @@ export async function checkModUpdates(cfg: PrismConfig, instanceId: string) {
 
 export async function updateMod(cfg: PrismConfig, instanceId: string, file: string) {
   requireWritable(cfg);
-  const dir = modsDir(cfg, instanceId);
-  const p = resolveModFile(cfg, instanceId, file.replace(/\.disabled$/, ""));
+  const p = resolveModFile(cfg, instanceId, file);
+  const wasDisabled = p.endsWith(".disabled");
   const hash = sha1(fs.readFileSync(p));
   const res = await fetch(`${API}/version_files`, {
     method: "POST",
@@ -481,10 +490,16 @@ export async function updateMod(cfg: PrismConfig, instanceId: string, file: stri
   const inst = getInstance(cfg, instanceId);
   const versions = await listProjectVersions(current.project_id);
   const latest = pickVersion(versions, inst.mcVersion, inst.loader);
-  if (latest.id === current.id) {
+  if (latest.id === current.id || isMrPickDowngrade(current, latest)) {
     return { file, updated: false, version: current.version_number };
   }
   // Install the new version first, then remove the old jar (backed up).
+  const ctx: DepContext = {
+    visited: new Map(),
+    conflicts: [],
+    declaredIncompatibles: new Map(),
+    titles: new Map(),
+  };
   const result = await installOne(
     cfg,
     instanceDir(cfg.dataDir, instanceId),
@@ -493,17 +508,34 @@ export async function updateMod(cfg: PrismConfig, instanceId: string, file: stri
     inst.mcVersion,
     inst.loader,
     latest.id,
+    0,
+    ctx,
   );
-  if (result.file !== path.basename(p)) {
+  let newFile = result.file;
+  const dir = modsDir(cfg, instanceId);
+  if (wasDisabled) {
+    // Preserve disabled state if the user updated a disabled mod.
+    const installedPath = path.join(dir, result.file);
+    const disabledDest = `${installedPath}.disabled`;
+    if (installedPath !== p && fs.existsSync(installedPath)) {
+      if (fs.existsSync(disabledDest)) backupFiles(cfg, [disabledDest]);
+      fs.renameSync(installedPath, disabledDest);
+      newFile = path.basename(disabledDest);
+    }
+  }
+  if (newFile !== path.basename(p) && fs.existsSync(p)) {
     backupFiles(cfg, [p]);
     fs.rmSync(p);
   }
+  // Clean up any stale .pw.toml index pointing to the old jar (e.g. dual-tracked
+  // CurseForge index or GUI-created index with a different filename stem).
+  removeIndexEntriesForFile(dir, path.basename(p).replace(/\.disabled$/, ""), result.indexFile);
   audit(cfg, "update_mod", instanceId, { file, from: current.version_number, to: latest.version_number });
   return {
     file,
     updated: true,
     fromVersion: current.version_number,
     toVersion: latest.version_number,
-    newFile: result.file,
+    newFile,
   };
 }

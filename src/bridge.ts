@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import type { PrismConfig } from "./config.js";
 import { mcpHome } from "./config.js";
@@ -37,6 +38,7 @@ function readBridgeInfo(dataDir: string): BridgeInfo | null {
 }
 
 function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -50,7 +52,12 @@ function pidAlive(pid: number): boolean {
 // length prefix followed by UTF-8 JSON (same as tools/prism-ctl.mjs).
 export function bridgeCall(info: BridgeInfo, method: string, params: unknown, timeoutMs = 30000): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    const pipePath = `\\\\.\\pipe\\${info.socketName}`;
+    const pipePath =
+      process.platform === "win32"
+        ? `\\\\.\\pipe\\${info.socketName}`
+        : info.socketName.startsWith("/")
+          ? info.socketName
+          : path.join(os.tmpdir(), info.socketName);
     const socket = net.createConnection(pipePath);
     const id = 1;
     let buffer = Buffer.alloc(0);
@@ -141,6 +148,7 @@ export async function tryBridge<T>(cfg: PrismConfig, method: string, params: unk
 }
 
 export async function bridgeStatus(cfg: PrismConfig) {
+  if (!bridgeEnabled()) return { available: false, reason: "bridge disabled via PRISM_BRIDGE=0" };
   const info = readBridgeInfo(cfg.dataDir);
   if (!info) return { available: false, reason: "no bridge.json (no bridge-enabled Prism is running for this data dir)" };
   const alive = pidAlive(info.pid);

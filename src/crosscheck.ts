@@ -1,8 +1,8 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { instanceDir, type PrismConfig } from "./config.js";
-import { getCfModsByIds, lookupCfFingerprints, readCfIndexEntries, searchModsCf } from "./curseforge.js";
+import { gameDir, mcpHome, type PrismConfig } from "./config.js";
+import { sha1, USER_AGENT } from "./fs-utils.js";
+import { getCfModsByIds, lookupCfFingerprints, readCfIndexEntries, resolveModFileOnDisk, searchModsCf } from "./curseforge.js";
 import { removeMod } from "./modrinth.js";
 import { requireConfirm, requireWritable } from "./safety.js";
 
@@ -15,11 +15,7 @@ import { requireConfirm, requireWritable } from "./safety.js";
 // rule; nothing is guessed from names or filenames.
 
 const MR_API = "https://api.modrinth.com/v2";
-const MR_UA = "prismlauncher-mcp/0.1.0 (https://github.com/PrismLauncher)";
-
-function sha1(buf: Buffer): string {
-  return crypto.createHash("sha1").update(buf).digest("hex");
-}
+const MR_UA = USER_AGENT;
 
 interface MrVersionFileHit {
   project_id: string;
@@ -47,20 +43,25 @@ export interface CrossModEntry {
 }
 
 export async function crossCheckMods(cfg: PrismConfig, instanceId: string) {
-  const dir = path.join(instanceDir(cfg.dataDir, instanceId), "minecraft", "mods");
+  const dir = path.join(gameDir(cfg.dataDir, instanceId), "mods");
   const jars = fs.existsSync(dir)
     ? fs.readdirSync(dir).filter((f) => f.endsWith(".jar") || f.endsWith(".jar.disabled"))
     : [];
 
-  // Modrinth inventory: identify every jar by sha1.
-  const hashToFile = new Map<string, string>();
-  for (const jar of jars) hashToFile.set(sha1(fs.readFileSync(path.join(dir, jar))), jar);
+  // Modrinth inventory: identify every jar by sha1 (preserve duplicate-byte files).
+  const hashToFiles = new Map<string, string[]>();
+  for (const jar of jars) {
+    const h = sha1(fs.readFileSync(path.join(dir, jar)));
+    const arr = hashToFiles.get(h);
+    if (arr) arr.push(jar);
+    else hashToFiles.set(h, [jar]);
+  }
   let byHash: Record<string, MrVersionFileHit> = {};
-  if (hashToFile.size > 0) {
+  if (hashToFiles.size > 0) {
     const res = await fetch(`${MR_API}/version_files`, {
       method: "POST",
       headers: { "User-Agent": MR_UA, "Content-Type": "application/json" },
-      body: JSON.stringify({ hashes: [...hashToFile.keys()], algorithm: "sha1" }),
+      body: JSON.stringify({ hashes: [...hashToFiles.keys()], algorithm: "sha1" }),
     });
     if (!res.ok) throw new Error(`Modrinth version_files -> HTTP ${res.status}`);
     byHash = (await res.json()) as Record<string, MrVersionFileHit>;
@@ -75,27 +76,27 @@ export async function crossCheckMods(cfg: PrismConfig, instanceId: string) {
   // disk), so keep them all.
   const mrBySlug = new Map<string, { projectId: string; title: string; files: { file: string; version?: string }[] }>();
   const knownFiles = new Set<string>();
-  for (const [hash, file] of hashToFile) {
+  for (const [hash, files] of hashToFiles) {
     const hit = byHash[hash];
     if (!hit) continue;
-    knownFiles.add(file);
     const proj = projects.get(hit.project_id);
-    if (!proj) continue;
-    const entry = mrBySlug.get(proj.slug) ?? { projectId: proj.id, title: proj.title, files: [] };
-    entry.files.push({ file, version: hit.version_number });
-    mrBySlug.set(proj.slug, entry);
+    for (const file of files) {
+      knownFiles.add(file);
+      if (!proj) continue;
+      const entry = mrBySlug.get(proj.slug) ?? { projectId: proj.id, title: proj.title, files: [] };
+      entry.files.push({ file, version: hit.version_number });
+      mrBySlug.set(proj.slug, entry);
+    }
   }
 
-  // CurseForge inventory: the packwiz .index entries Prism/MCP installs write.
+  // CurseForge inventory: the packwiz .index entries Prism/MCP installs write
+  // (ignoring orphaned index files whose jar was deleted from disk).
   const cfBySlug = new Map<string, CrossModEntry["curseforge"]>();
   for (const e of readCfIndexEntries(dir)) {
-    const onDisk = fs.existsSync(path.join(dir, e.fileName))
-      ? e.fileName
-      : fs.existsSync(path.join(dir, e.fileName + ".disabled"))
-        ? e.fileName + ".disabled"
-        : e.fileName;
-    cfBySlug.set(e.slug, { projectId: e.projectId, file: onDisk, fileId: e.fileId, identifiedBy: "index" });
-    knownFiles.add(onDisk);
+    const onDisk = resolveModFileOnDisk(dir, e.fileName);
+    if (!onDisk) continue;
+    cfBySlug.set(e.slug, { projectId: e.projectId, file: onDisk.file, fileId: e.fileId, identifiedBy: "index" });
+    knownFiles.add(onDisk.file);
     knownFiles.add(e.fileName);
   }
 
@@ -200,23 +201,25 @@ export async function crossCheckMods(cfg: PrismConfig, instanceId: string) {
     }
   }
   let crossrefsTotal = 0;
-  try {
-    const home = path.join(cfg.dataDir, "prismlauncher-mcp");
-    fs.mkdirSync(home, { recursive: true });
-    const file = path.join(home, "crossrefs.json");
-    let existing: Record<string, { modrinth?: string; curseforge?: number }> = {};
-    if (fs.existsSync(file)) {
-      existing = (JSON.parse(fs.readFileSync(file, "utf8")) as { pairs?: typeof existing }).pairs ?? {};
+  if (!cfg.readOnly) {
+    try {
+      const home = mcpHome(cfg.dataDir);
+      fs.mkdirSync(home, { recursive: true });
+      const file = path.join(home, "crossrefs.json");
+      let existing: Record<string, { modrinth?: string; curseforge?: number }> = {};
+      if (fs.existsSync(file)) {
+        existing = (JSON.parse(fs.readFileSync(file, "utf8")) as { pairs?: typeof existing }).pairs ?? {};
+      }
+      const merged = { ...existing, ...pairs };
+      crossrefsTotal = Object.keys(merged).length;
+      fs.writeFileSync(
+        file,
+        JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), pairs: merged }, null, 2),
+        "utf8",
+      );
+    } catch {
+      // The table is a convenience for the GUI; never fail the check over it.
     }
-    const merged = { ...existing, ...pairs };
-    crossrefsTotal = Object.keys(merged).length;
-    fs.writeFileSync(
-      file,
-      JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), pairs: merged }, null, 2),
-      "utf8",
-    );
-  } catch {
-    // The table is a convenience for the GUI; never fail the check over it.
   }
 
   return {
@@ -265,12 +268,17 @@ export async function dedupeMod(
     if (targets.length === 0) throw new Error(`the modrinth copy of ${slug} has no file to remove`);
     for (const t of targets) removed.push(removeMod(cfg, instanceId, t.file, true));
   }
+  const keptFiles =
+    keep === "modrinth"
+      ? (dup.modrinth?.files ?? [])
+          .filter((f) => stripDisabled(f.file) !== stripDisabled(dup.curseforge?.file))
+          .map((f) => f.file)
+      : [dup.curseforge?.file];
   return {
     instance: instanceId,
     slug,
     kept: keep,
-    keptFiles:
-      keep === "modrinth" ? (dup.modrinth?.files ?? []).map((f) => f.file) : [dup.curseforge?.file],
+    keptFiles,
     removed,
   };
 }

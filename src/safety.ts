@@ -28,9 +28,17 @@ export function backupFiles(cfg: PrismConfig, files: string[]): string | undefin
   const existing = files.filter((f) => fs.existsSync(f));
   if (existing.length === 0) return undefined;
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const destDir = path.join(mcpHome(cfg.dataDir), "backups", stamp);
+  const backupsRoot = path.join(mcpHome(cfg.dataDir), "backups");
+  let destDir = path.join(backupsRoot, stamp);
+  let suffix = 1;
+  while (fs.existsSync(destDir)) {
+    destDir = path.join(backupsRoot, `${stamp}-${suffix++}`);
+  }
+  const dataRoot = path.resolve(cfg.dataDir);
   for (const f of existing) {
-    const dest = path.join(destDir, path.relative(cfg.dataDir, f));
+    const rel = path.relative(dataRoot, path.resolve(f));
+    const inside = rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+    const dest = inside ? path.join(destDir, rel) : path.join(destDir, "external", path.basename(f));
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.copyFileSync(f, dest);
   }

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { assertSafeName } from "./fs-utils.js";
 
 export interface PrismConfig {
   dataDir: string;
@@ -8,8 +9,51 @@ export interface PrismConfig {
   prismExe?: string;
 }
 
-// Data dir resolution order (per PLAN.md §7):
-//   --data-dir arg / PRISM_DATA_DIR env -> exe-adjacent UserData/ -> %APPDATA%\PrismLauncher
+export const CONFIG_FILENAMES = ["freesmlauncher.cfg", "prismlauncher.cfg"] as const;
+
+export function hasLauncherConfig(dir: string): boolean {
+  return CONFIG_FILENAMES.some((name) => fs.existsSync(path.join(dir, name)));
+}
+
+// Resolve the launcher's global config file inside a data directory.
+// Prefers an existing freesmlauncher.cfg or prismlauncher.cfg; otherwise
+// chooses based on the data directory name.
+export function globalCfgPath(dataDir: string): string {
+  for (const name of CONFIG_FILENAMES) {
+    const candidate = path.join(dataDir, name);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  const base = path.basename(dataDir).toLowerCase();
+  return path.join(dataDir, base.includes("freesm") ? "freesmlauncher.cfg" : "prismlauncher.cfg");
+}
+
+function defaultDataDirCandidates(): string[] {
+  const home = os.homedir();
+  if (process.platform === "win32") {
+    const appData = process.env.APPDATA || path.join(home, "AppData", "Roaming");
+    return [
+      path.join(appData, "PrismLauncher"),
+      path.join(appData, "FreesmLauncher"),
+    ];
+  }
+  if (process.platform === "darwin") {
+    const appSupport = path.join(home, "Library", "Application Support");
+    return [
+      path.join(appSupport, "PrismLauncher"),
+      path.join(appSupport, "FreesmLauncher"),
+    ];
+  }
+  const xdgData = process.env.XDG_DATA_HOME || path.join(home, ".local", "share");
+  return [
+    path.join(xdgData, "PrismLauncher"),
+    path.join(xdgData, "FreesmLauncher"),
+    path.join(home, ".var", "app", "org.prismlauncher.PrismLauncher", "data", "PrismLauncher"),
+    path.join(home, ".var", "app", "org.freesmlauncher.FreesmLauncher", "data", "FreesmLauncher"),
+  ];
+}
+
+// Data dir resolution order:
+//   --data-dir arg / PRISM_DATA_DIR env -> exe-adjacent UserData/ -> OS default launcher dir
 export function loadConfig(argv: string[]): PrismConfig {
   let dataDir: string | undefined;
   let readOnly = process.env.PRISM_MCP_READ_ONLY === "1";
@@ -17,19 +61,22 @@ export function loadConfig(argv: string[]): PrismConfig {
     if (argv[i] === "--data-dir" && argv[i + 1]) dataDir = argv[++i];
     if (argv[i] === "--read-only") readOnly = true;
   }
-  if (!dataDir) dataDir = process.env.PRISM_DATA_DIR;
+  if (!dataDir) dataDir = process.env.PRISM_DATA_DIR || undefined;
   if (!dataDir) {
     const adjacent = path.join(path.dirname(process.execPath), "UserData");
-    if (fs.existsSync(path.join(adjacent, "prismlauncher.cfg"))) dataDir = adjacent;
+    if (hasLauncherConfig(adjacent)) dataDir = adjacent;
   }
   if (!dataDir) {
-    const appData = process.env.APPDATA ?? path.join(os.homedir(), "AppData", "Roaming");
-    dataDir = path.join(appData, "PrismLauncher");
+    const candidates = defaultDataDirCandidates();
+    dataDir =
+      candidates.find((c) => hasLauncherConfig(c)) ??
+      candidates.find((c) => fs.existsSync(c)) ??
+      candidates[0];
   }
   return {
-    dataDir,
+    dataDir: path.resolve(dataDir),
     readOnly,
-    prismExe: process.env.PRISM_EXE,
+    prismExe: process.env.PRISM_EXE || undefined,
   };
 }
 
@@ -38,8 +85,8 @@ export function mcpHome(dataDir: string): string {
 }
 
 // One-time rename of the state dir from the pre-0.5.0 name (prism-mcp).
-// Runs at startup: if the old dir exists and the new one does not, move it
-// whole so audit logs, backups, blocked records and lang-work carry over.
+// Runs at startup when writable: if the old dir exists and the new one does
+// not, move it whole so audit logs, backups, blocked records and lang-work carry over.
 export function migrateStateDir(dataDir: string): void {
   const oldDir = path.join(dataDir, "prism-mcp");
   const newDir = mcpHome(dataDir);
@@ -54,9 +101,19 @@ export function instancesDir(dataDir: string): string {
 }
 
 export function instanceDir(dataDir: string, id: string): string {
-  // Instance id is a directory name; refuse path traversal outright.
-  if (id.includes("/") || id.includes("\\") || id.includes("..")) {
-    throw new Error(`invalid instance id: ${id}`);
-  }
+  assertSafeName(id, "instance id");
   return path.join(instancesDir(dataDir), id);
+}
+
+// Matches Prism/Freesm's MinecraftInstance::gameRoot(): uses `.minecraft` only
+// when it already exists without a `minecraft` sibling; defaults to `minecraft`.
+export function instanceGameDir(instDir: string): string {
+  const mcDir = path.join(instDir, "minecraft");
+  const dotMcDir = path.join(instDir, ".minecraft");
+  if (fs.existsSync(dotMcDir) && !fs.existsSync(mcDir)) return dotMcDir;
+  return mcDir;
+}
+
+export function gameDir(dataDir: string, id: string): string {
+  return instanceGameDir(instanceDir(dataDir, id));
 }
